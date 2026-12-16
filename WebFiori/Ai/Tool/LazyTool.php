@@ -10,6 +10,8 @@
  */
 namespace WebFiori\Ai\Tool;
 
+use WebFiori\Ai\Run\RunContext;
+
 /**
  * A lazy-loading tool that defers instantiation until execution.
  *
@@ -34,7 +36,7 @@ namespace WebFiori\Ai\Tool;
  *
  * @author Ibrahim
  */
-class LazyTool implements ToolInterface {
+class LazyTool implements RunAwareToolInterface {
     /**
      * Tool description.
      *
@@ -120,6 +122,27 @@ class LazyTool implements ToolInterface {
         }
 
         return '';
+    }
+
+    /**
+     * Executes the tool with the given arguments as part of a run.
+     *
+     * Forwards the run context to the wrapped tool when that tool implements
+     * {@see RunAwareToolInterface}. Otherwise it behaves like {@see execute()}.
+     *
+     * @param array<string, mixed> $arguments The arguments provided by the AI model.
+     * @param RunContext $run The run that called the tool.
+     *
+     * @return string|ToolResponse The result of the tool execution.
+     */
+    public function executeInRun(array $arguments, RunContext $run): string|ToolResponse {
+        $this->ensureInitialized();
+
+        if ($this->instance instanceof RunAwareToolInterface) {
+            return $this->instance->executeInRun($arguments, $run);
+        }
+
+        return $this->execute($arguments);
     }
 
     /**

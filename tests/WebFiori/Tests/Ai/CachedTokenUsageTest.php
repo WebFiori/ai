@@ -268,4 +268,77 @@ class CachedTokenUsageTest extends TestCase {
 
         return $method->invoke($client, 'm', $usage);
     }
+
+    public function testSumAddsEveryCountOfEveryRequest(): void {
+        $sum = Usage::sum([new Usage(1000, 10, 400, 100), new Usage(2000, 20, 500, 50), new Usage(3000, 30)]);
+
+        $this->assertSame(6000, $sum->getPromptTokens());
+        $this->assertSame(60, $sum->getCompletionTokens());
+        $this->assertSame(900, $sum->getCachedTokens());
+        $this->assertSame(150, $sum->getCacheWriteTokens());
+        $this->assertSame(6060, $sum->getTotalTokens());
+    }
+
+    public function testSumSkipsRequestsThatReportedNoUsage(): void {
+        $sum = Usage::sum([null, new Usage(10, 1), null, new Usage(20, 2)]);
+
+        $this->assertSame(30, $sum->getPromptTokens());
+        $this->assertSame(3, $sum->getCompletionTokens());
+    }
+
+    public function testSumIsNullWhenNoRequestReportedUsage(): void {
+        $this->assertNull(Usage::sum([]));
+        $this->assertNull(Usage::sum([null, null]));
+    }
+
+    public function testSumOfOneRequestEqualsThatRequest(): void {
+        $this->assertEquals(new Usage(7, 3, 2, 1), Usage::sum([new Usage(7, 3, 2, 1)]));
+    }
+
+    public function testCostResultRoundTripsThroughAnArray(): void {
+        $cost = new CostResult(1.5, 0.5, 'gpt-4o', 'EUR', 0.4, 0.2);
+
+        $this->assertSame([
+            'input_cost' => 1.5,
+            'output_cost' => 0.5,
+            'model' => 'gpt-4o',
+            'currency' => 'EUR',
+            'cached_input_cost' => 0.4,
+            'cache_write_cost' => 0.2,
+        ], $cost->toArray());
+        $this->assertEquals($cost, CostResult::fromArray($cost->toArray()));
+    }
+
+    public function testCostResultFromEmptyArrayFallsBackToZeroAndUsd(): void {
+        $this->assertEquals(new CostResult(0.0, 0.0, '', 'USD'), CostResult::fromArray([]));
+    }
+
+    public function testCostSumAddsEveryPartAndListsEachModelOnce(): void {
+        $sum = CostResult::sum([
+            new CostResult(1.0, 0.5, 'a', 'USD', 0.25, 0.125),
+            null,
+            new CostResult(2.0, 1.0, 'b', 'USD', 0.5, 0.25),
+            new CostResult(4.0, 2.0, 'a', 'USD', 1.0, 0.5),
+        ]);
+
+        $this->assertEqualsWithDelta(7.0, $sum->getInputCost(), 1e-9);
+        $this->assertEqualsWithDelta(3.5, $sum->getOutputCost(), 1e-9);
+        $this->assertEqualsWithDelta(1.75, $sum->getCachedInputCost(), 1e-9);
+        $this->assertEqualsWithDelta(0.875, $sum->getCacheWriteCost(), 1e-9);
+        $this->assertEqualsWithDelta(10.5, $sum->getTotal(), 1e-9);
+        $this->assertSame('a,b', $sum->getModel());
+        $this->assertSame('USD', $sum->getCurrency());
+    }
+
+    public function testCostSumIsNullWhenThereIsNothingToAdd(): void {
+        $this->assertNull(CostResult::sum([]));
+        $this->assertNull(CostResult::sum([null]));
+    }
+
+    public function testCostSumRefusesDifferentCurrencies(): void {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('USD and EUR');
+
+        CostResult::sum([new CostResult(1.0, 1.0, 'a', 'USD'), new CostResult(1.0, 1.0, 'b', 'EUR')]);
+    }
 }

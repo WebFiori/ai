@@ -56,6 +56,9 @@ use WebFiori\Ai\Redaction\RedactionConfig;
 use WebFiori\Ai\Redaction\RedactionService;
 use WebFiori\Ai\RetryConfig;
 use WebFiori\Ai\Role;
+use WebFiori\Ai\Run\RunContext;
+use WebFiori\Ai\Run\RunResult;
+use WebFiori\Ai\Run\RunStats;
 use WebFiori\Ai\Status;
 use WebFiori\Ai\StatusEmitterInterface;
 use WebFiori\Ai\Temperature\ChatContext;
@@ -65,6 +68,7 @@ use WebFiori\Ai\Tool\AgentMessageStrategy;
 use WebFiori\Ai\Tool\AgentTool;
 use WebFiori\Ai\Tool\DomainBoundaries;
 use WebFiori\Ai\Tool\RememberStrategyInterface;
+use WebFiori\Ai\Tool\RunAwareToolInterface;
 use WebFiori\Ai\Tool\ToolCall;
 use WebFiori\Ai\Tool\ToolInterface;
 use WebFiori\Ai\Tool\ToolResponse;
@@ -263,6 +267,8 @@ abstract class AbstractClient implements ProviderInterface {
 
         $tools = $options[ChatOption::TOOLS] ?? [];
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
+        $run = $this->resolveRunContext($options);
+        $endedByTool = null;
 
         // Resolve mid-loop (between-tool-iterations) truncation configuration
         // up front so misconfiguration fails fast, before any HTTP call.
@@ -296,7 +302,8 @@ abstract class AbstractClient implements ProviderInterface {
                 $boundaries,
                 $messages,
                 $model,
-                $requestId
+                $requestId,
+                $run
             );
 
             if ($boundaryResponse !== null) {
@@ -304,7 +311,7 @@ abstract class AbstractClient implements ProviderInterface {
             }
         }
 
-        $this->statusEmitter->emit(Status::PREPARING, [
+        $this->emitStatus($run, Status::PREPARING, [
             'model' => $model,
             'message_count' => count($messages),
             'tool_count' => count($tools),
@@ -312,7 +319,7 @@ abstract class AbstractClient implements ProviderInterface {
 
         // Apply context window strategy if set
         if ($this->contextStrategy !== null) {
-            $this->statusEmitter->emit(Status::TRUNCATING_CONTEXT, []);
+            $this->emitStatus($run, Status::TRUNCATING_CONTEXT, []);
         }
         $messages = $this->applyContextStrategy($messages, $tools);
 
@@ -343,7 +350,7 @@ abstract class AbstractClient implements ProviderInterface {
                     ['key' => $cacheKey]
                 ));
 
-                $this->statusEmitter->emit(Status::CACHE_HIT, ['key' => $cacheKey]);
+                $this->emitStatus($run, Status::CACHE_HIT, ['key' => $cacheKey]);
 
                 return $cached->getData();
             }
@@ -353,7 +360,7 @@ abstract class AbstractClient implements ProviderInterface {
                 ['key' => $cacheKey]
             ));
 
-            $this->statusEmitter->emit(Status::CACHE_MISS, []);
+            $this->emitStatus($run, Status::CACHE_MISS, []);
         }
 
         $this->logInfo('Chat request started', [
@@ -368,7 +375,7 @@ abstract class AbstractClient implements ProviderInterface {
         ));
 
         try {
-            $this->statusEmitter->emit(Status::SENDING_REQUEST, [
+            $this->emitStatus($run, Status::SENDING_REQUEST, [
                 'model' => $model,
                 'iteration' => 0,
             ]);
@@ -376,8 +383,10 @@ abstract class AbstractClient implements ProviderInterface {
             $request = $this->buildChatRequest($messages, $options);
             $request = $request->withCancellationToken($this->cancellationFrom($options));
             $httpResponse = $this->sendRequest($request);
+            $run->getTrace()->recordRequest();
             $this->handleErrorResponse($httpResponse);
             $response = $this->parseChatResponse($httpResponse);
+            $this->recordResponse($run, $response);
             $requestUsages = [$response->getUsage()];
 
             $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
@@ -399,7 +408,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $messages[] = $response->getMessage();
 
                     $toolCalls = $response->getMessage()->getToolCalls();
-                    $toolResults = $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $cancellationToken);
+                    $toolResults = $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $run);
 
                     foreach ($toolResults as $toolCallId => $result) {
                         $this->logDebug('Tool executed', [
@@ -414,6 +423,17 @@ abstract class AbstractClient implements ProviderInterface {
                             [],
                             new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
                         );
+                    }
+
+                    // Every tool of this iteration produced the final answer, so
+                    // asking the model again would only make it repeat it.
+                    $finalResponse = $this->finalToolResponse($toolResults, $response->getModel());
+
+                    if ($finalResponse !== null) {
+                        $response = $finalResponse;
+                        $endedByTool = implode(',', array_column($toolResults, 'name'));
+
+                        break;
                     }
 
                     // Re-apply the context window strategy *between* iterations
@@ -436,7 +456,7 @@ abstract class AbstractClient implements ProviderInterface {
                             // request no longer corresponds to the leading messages
                             // and cannot be extended. Build the next request from
                             // scratch instead of asking a provider to append to it.
-                            $this->statusEmitter->emit(Status::TRUNCATING_CONTEXT, [
+                            $this->emitStatus($run, Status::TRUNCATING_CONTEXT, [
                                 'iteration' => $iteration,
                             ]);
                             $rebuild = true;
@@ -460,14 +480,16 @@ abstract class AbstractClient implements ProviderInterface {
 
                     $formattedCount = count($messages);
 
-                    $this->statusEmitter->emit(Status::SENDING_REQUEST, [
+                    $this->emitStatus($run, Status::SENDING_REQUEST, [
                         'model' => $model,
                         'iteration' => $iteration,
                     ]);
 
                     $httpResponse = $this->sendRequest($request);
+                    $run->getTrace()->recordRequest();
                     $this->handleErrorResponse($httpResponse);
                     $response = $this->parseChatResponse($httpResponse);
+                    $this->recordResponse($run, $response);
                     $requestUsages[] = $response->getUsage();
                 }
 
@@ -481,17 +503,18 @@ abstract class AbstractClient implements ProviderInterface {
                     && $iteration >= $maxIterations
                     && $response->hasToolCalls()
                 ) {
-                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken);
+                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken, $run);
                     $requestUsages[] = $response->getUsage();
                 }
 
-                // The response describes the last request only. Report the
-                // usage of every request the tool loop sent (issue #216).
-                if (count($requestUsages) > 1) {
+                // The response describes the last request only, or no request when
+                // a tool ended the loop. Report the usage of every request the tool
+                // loop sent (issue #216).
+                if (count($requestUsages) > 1 || $endedByTool !== null) {
                     $response = new ChatResponse(
                         $response->getMessage(),
                         $response->getModel(),
-                        $this->sumUsages($requestUsages),
+                        Usage::sum($requestUsages),
                         $response->getFinishReason(),
                         $response->getRequestId()
                     );
@@ -532,7 +555,8 @@ abstract class AbstractClient implements ProviderInterface {
                 $response->getModel(),
                 $response->getUsage(),
                 $response->getFinishReason(),
-                $response->getRequestId() ?? $requestId
+                $response->getRequestId() ?? $requestId,
+                $this->nestedRunsOf($run)
             );
 
             // Calculate and attach cost if pricing is configured
@@ -589,13 +613,13 @@ abstract class AbstractClient implements ProviderInterface {
 
             $this->emitAudit($auditEntry);
 
-            $this->statusEmitter->emit(Status::COMPLETED, [
+            $this->emitStatus($run, Status::COMPLETED, [
                 'model' => $response->getModel(),
                 'duration_ms' => $durationMs,
                 'total_tokens' => $response->getUsage()?->getTotalTokens(),
                 'cost' => $response->getCost()?->getTotal(),
                 'currency' => $response->getCost()?->getCurrency(),
-            ]);
+            ] + ($endedByTool !== null ? ['ended_by_tool' => $endedByTool] : []));
 
             // Extract and store facts from the response
             if ($this->memory !== null && $this->rememberStrategy !== null) {
@@ -627,7 +651,7 @@ abstract class AbstractClient implements ProviderInterface {
                 ]
             ));
 
-            $this->statusEmitter->emit(Status::CANCELLED, [
+            $this->emitStatus($run, Status::CANCELLED, [
                 'latency_ms' => $durationMs,
             ]);
 
@@ -654,7 +678,7 @@ abstract class AbstractClient implements ProviderInterface {
                 ]
             ));
 
-            $this->statusEmitter->emit(Status::ERROR, [
+            $this->emitStatus($run, Status::ERROR, [
                 'error' => $e->getMessage(),
                 'type' => get_class($e),
             ]);
@@ -1512,6 +1536,10 @@ abstract class AbstractClient implements ProviderInterface {
         $startTime = microtime(true);
         $tokenCount = 0;
 
+        // Resolve the run once, so its limits are checked before anything is sent
+        // and the streaming tool loop uses the same run.
+        $options[ChatOption::RUN_CONTEXT] = $this->resolveRunContext($options);
+
         // Apply context window strategy if set
         $messages = $this->applyContextStrategy($messages, $tools);
 
@@ -1689,6 +1717,7 @@ abstract class AbstractClient implements ProviderInterface {
         $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
         $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
         $cancellationToken = $this->cancellationFrom($options);
+        $run = $this->resolveRunContext($options);
         $iteration = 0;
 
         // Usage of the tool-call turns that came before the response handed to
@@ -1696,15 +1725,18 @@ abstract class AbstractClient implements ProviderInterface {
         // caller sees the usage of every request of the loop (issue #216).
         $earlierUsages = [];
         $onFinalComplete = $onComplete;
-        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete): void
+        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete, $run): void
         {
-            if ($response instanceof ChatResponse && count($earlierUsages) > 0) {
+            $nestedRuns = $this->nestedRunsOf($run);
+
+            if ($response instanceof ChatResponse && (count($earlierUsages) > 0 || count($nestedRuns) > 0)) {
                 $response = new ChatResponse(
                     $response->getMessage(),
                     $response->getModel(),
-                    $this->sumUsages([...$earlierUsages, $response->getUsage()]),
+                    Usage::sum([...$earlierUsages, $response->getUsage()]),
                     $response->getFinishReason(),
-                    $response->getRequestId()
+                    $response->getRequestId(),
+                    $nestedRuns
                 );
             }
 
@@ -1728,7 +1760,7 @@ abstract class AbstractClient implements ProviderInterface {
             $request = $this->buildStreamChatRequest($messages, $options)
                 ->withCancellationToken($cancellationToken);
 
-            $this->statusEmitter->emit(Status::SENDING_REQUEST, [
+            $this->emitStatus($run, Status::SENDING_REQUEST, [
                 'model' => $model,
                 'iteration' => $iteration,
             ]);
@@ -1743,6 +1775,7 @@ abstract class AbstractClient implements ProviderInterface {
                 },
                 $onError
             );
+            $run->getTrace()->recordRequest();
 
             $isFinalTurn = !$turnResponse instanceof ChatResponse || !$turnResponse->hasToolCalls();
 
@@ -1764,7 +1797,7 @@ abstract class AbstractClient implements ProviderInterface {
             if ($iteration >= $maxIterations) {
                 if ($options[ChatOption::FINAL_SYNTHESIS_ON_MAX_ITERATIONS] ?? false) {
                     $earlierUsages[] = $turnResponse->getUsage();
-                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $onToken, $onComplete, $onError);
+                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $run, $onToken, $onComplete, $onError);
 
                     return;
                 }
@@ -1785,7 +1818,7 @@ abstract class AbstractClient implements ProviderInterface {
                 $turnResponse->getMessage()->getToolCalls(),
                 $parallelTools,
                 $messages,
-                $cancellationToken
+                $run
             );
 
             foreach ($toolResults as $toolCallId => $result) {
@@ -1795,6 +1828,17 @@ abstract class AbstractClient implements ProviderInterface {
                     [],
                     new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
                 );
+            }
+
+            // Every tool of this turn produced the final answer: stream it as one
+            // chunk and end without another request.
+            $finalResponse = $this->finalToolResponse($toolResults, $turnResponse->getModel());
+
+            if ($finalResponse !== null) {
+                $onToken($finalResponse->getMessage()->getContent());
+                $onComplete($finalResponse);
+
+                return;
             }
         }
     }
@@ -1812,6 +1856,7 @@ abstract class AbstractClient implements ProviderInterface {
      * @param array<string, mixed> $options The original streaming options.
      * @param string|null $model The resolved model id.
      * @param CancellationToken|null $cancellationToken The request's token, if any.
+     * @param RunContext $run The run the synthesis turn belongs to.
      * @param callable $onToken Per-token callback (already wrapped).
      * @param callable $onComplete Completion callback (already wrapped).
      * @param callable $onError Error callback (already wrapped).
@@ -1821,6 +1866,7 @@ abstract class AbstractClient implements ProviderInterface {
         array $options,
         ?string $model,
         ?CancellationToken $cancellationToken,
+        RunContext $run,
         callable $onToken,
         callable $onComplete,
         callable $onError
@@ -1830,7 +1876,7 @@ abstract class AbstractClient implements ProviderInterface {
         $synthMessages = $this->synthesisMessages($messages, $options);
         $synthOptions = $this->synthesisOptions($options);
 
-        $this->statusEmitter->emit(Status::FINAL_SYNTHESIS, ['model' => $model]);
+        $this->emitStatus($run, Status::FINAL_SYNTHESIS, ['model' => $model]);
         $this->logInfo('Final synthesis pass (streaming tool loop hit iteration cap)', [
             'provider' => $this->getName(),
             'model' => $model,
@@ -1840,6 +1886,7 @@ abstract class AbstractClient implements ProviderInterface {
             ->withCancellationToken($cancellationToken);
 
         $this->doStreamChat($request, $onToken, $onComplete, $onError);
+        $run->getTrace()->recordRequest();
     }
 
     /**
@@ -1893,6 +1940,7 @@ abstract class AbstractClient implements ProviderInterface {
      * @param Message[] $messages The conversation messages.
      * @param string|null $model The resolved model name.
      * @param string $requestId The request identifier.
+     * @param RunContext $run The run the request belongs to.
      *
      * @return ChatResponse|null A synthetic redirect response, or null to proceed.
      */
@@ -1900,7 +1948,8 @@ abstract class AbstractClient implements ProviderInterface {
         DomainBoundaries $boundaries,
         array $messages,
         ?string $model,
-        string $requestId
+        string $requestId,
+        RunContext $run
     ): ?ChatResponse {
         $question = $this->latestUserMessage($messages);
 
@@ -1916,7 +1965,8 @@ abstract class AbstractClient implements ProviderInterface {
             $decision->toArray()
         );
         $this->emitMetric($decision->isBlocked() ? 'boundary.blocked' : 'boundary.allowed', $traceData);
-        $this->statusEmitter->emit(
+        $this->emitStatus(
+            $run,
             $enforced ? Status::BOUNDARY_REDIRECT : Status::BOUNDARY_ALLOWED,
             $decision->toArray()
         );
@@ -1991,11 +2041,14 @@ abstract class AbstractClient implements ProviderInterface {
      * @param ToolCall[] $toolCalls The tool calls to execute.
      * @param bool $parallel Reserved for future parallel execution support.
      * @param Message[] $messages The current conversation messages for context injection.
+     * @param RunContext $run The run the tool calls belong to. Tools that implement
+     *        {@see RunAwareToolInterface} receive it with the id of their tool call.
      *
      * @return array<string, array{name: string, output: string, duration_ms: int, ok: bool}> Results keyed by tool call ID.
      */
-    private function executeTools(array $tools, array $toolCalls, bool $parallel, array $messages = [], ?CancellationToken $cancellationToken = null): array {
+    private function executeTools(array $tools, array $toolCalls, bool $parallel, array $messages, RunContext $run): array {
         $results = [];
+        $cancellationToken = $run->getCancellationToken();
         $overallStart = microtime(true);
 
         foreach ($toolCalls as $toolCall) {
@@ -2008,13 +2061,13 @@ abstract class AbstractClient implements ProviderInterface {
             $tool = $this->findTool($tools, $toolCall->getName());
             $toolCallId = $toolCall->getId();
 
-            $this->statusEmitter->emit(Status::TOOL_CALLING, [
+            $this->emitStatus($run, Status::TOOL_CALLING, [
                 'tool' => $toolCall->getName(),
                 'tool_call_id' => $toolCallId,
                 'arguments' => $toolCall->getArguments(),
             ]);
 
-            $this->statusEmitter->emit(Status::TOOL_EXECUTING, [
+            $this->emitStatus($run, Status::TOOL_EXECUTING, [
                 'tool' => $toolCall->getName(),
                 'tool_call_id' => $toolCallId,
             ]);
@@ -2042,13 +2095,13 @@ abstract class AbstractClient implements ProviderInterface {
                 $output = json_encode(['error' => $error]);
             } else {
                 try {
-                    // Propagate the outer run's token so cancelling it also
-                    // aborts the nested agent run.
-                    if ($tool instanceof AgentTool) {
-                        $tool->setCancellationToken($cancellationToken);
-                    }
-
-                    $output = $tool->execute($toolCall->getArguments());
+                    // Tools that implement RunAwareToolInterface receive the run,
+                    // which carries the cancellation token and the nesting to
+                    // any nested agent run. The run is an argument, not state on
+                    // the tool, so one tool instance can run inside itself.
+                    $output = $tool instanceof RunAwareToolInterface
+                        ? $tool->executeInRun($toolCall->getArguments(), $run->withToolCall($toolCallId))
+                        : $tool->execute($toolCall->getArguments());
 
                     // Deterministic failure signal via ToolResponse::error().
                     if ($output instanceof ToolResponse && $output->isError()) {
@@ -2082,19 +2135,14 @@ abstract class AbstractClient implements ProviderInterface {
                         'exception_class' => $exceptionClass,
                         'error' => $error,
                     ]);
-                } finally {
-                    // Per-run state: never leave a (possibly cancelled) token
-                    // on a long-lived AgentTool.
-                    if ($tool instanceof AgentTool) {
-                        $tool->setCancellationToken(null);
-                    }
                 }
             }
 
             $duration = (int) ((microtime(true) - $start) * 1000);
+            $run->getTrace()->recordToolCall($toolCall->getName(), $ok);
 
             if ($ok) {
-                $this->statusEmitter->emit(Status::TOOL_COMPLETED, [
+                $this->emitStatus($run, Status::TOOL_COMPLETED, [
                     'tool' => $toolCall->getName(),
                     'tool_call_id' => $toolCallId,
                     'duration_ms' => $duration,
@@ -2119,7 +2167,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $context['exception_class'] = $exceptionClass;
                 }
 
-                $this->statusEmitter->emit(Status::TOOL_FAILED, $context);
+                $this->emitStatus($run, Status::TOOL_FAILED, $context);
             }
 
             $results[$toolCall->getId()] = [
@@ -2128,6 +2176,8 @@ abstract class AbstractClient implements ProviderInterface {
                 'parts' => $parts,
                 'duration_ms' => $duration,
                 'ok' => $ok,
+                // An error result is never final, so a failed tool cannot end the loop.
+                'final' => $output instanceof ToolResponse && $output->isFinal(),
             ];
         }
 
@@ -2558,36 +2608,6 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
-     * Adds up the usage reported by each request of a tool loop.
-     *
-     * Requests that reported no usage are skipped.
-     *
-     * @param array<int, Usage|null> $usages The usage of each request.
-     *
-     * @return Usage|null The summed usage, or null if no request reported any.
-     */
-    private function sumUsages(array $usages): ?Usage {
-        $prompt = 0;
-        $completion = 0;
-        $cached = 0;
-        $cacheWrite = 0;
-        $reported = false;
-
-        foreach ($usages as $usage) {
-            if ($usage === null) {
-                continue;
-            }
-            $reported = true;
-            $prompt += $usage->getPromptTokens();
-            $completion += $usage->getCompletionTokens();
-            $cached += $usage->getCachedTokens();
-            $cacheWrite += $usage->getCacheWriteTokens();
-        }
-
-        return $reported ? new Usage($prompt, $completion, $cached, $cacheWrite) : null;
-    }
-
-    /**
      * Builds the options array for the final synthesis request (ADR-0059).
      *
      * Removes tools and disables auto-execution so the model must answer in
@@ -2630,6 +2650,148 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Returns the response that ends a tool loop, when every tool result of an
+     * iteration is final.
+     *
+     * @param array<string, array{name: string, output: string, final: bool}> $toolResults
+     *        The results of one iteration, from {@see executeTools()}. The loop only
+     *        executes tools when the model asked for at least one, so it is never empty.
+     * @param string $model The model of the response that asked for the tools.
+     *
+     * @return ChatResponse|null The response, with the final texts joined by a blank
+     *         line, or null when at least one result is not final.
+     */
+    private function finalToolResponse(array $toolResults, string $model): ?ChatResponse {
+        foreach ($toolResults as $result) {
+            if (!$result['final']) {
+                return null;
+            }
+        }
+
+        return new ChatResponse(
+            new Message(Role::ASSISTANT, implode("\n\n", array_column($toolResults, 'output'))),
+            $model,
+            null,
+            ChatResponse::FINISH_TOOL_FINAL
+        );
+    }
+
+    /**
+     * Reads a run limit option.
+     *
+     * @param array<string, mixed> $options The chat options.
+     * @param string $name The option name.
+     *
+     * @return int|null The limit, or null when the option is not set.
+     *
+     * @throws InvalidConfigException If the value is not a non-negative integer.
+     */
+    private function limitOption(array $options, string $name): ?int {
+        $value = $options[$name] ?? null;
+
+        if ($value === null) {
+            return null;
+        }
+
+        if (!is_int($value) || $value < 0) {
+            throw new InvalidConfigException("ChatOption '$name' must be a non-negative integer or null.", $name);
+        }
+
+        return $value;
+    }
+
+    /**
+     * Returns the nested run results a response of the given run should carry.
+     *
+     * Only the top-level run reports them. A nested run leaves its results with
+     * the run that started it.
+     *
+     * @param RunContext $run The run that produced the response.
+     *
+     * @return RunResult[] The results, or an empty array for a nested run.
+     */
+    private function nestedRunsOf(RunContext $run): array {
+        return $run->getDepth() === 0 ? $run->getStats()->getResults() : [];
+    }
+
+    /**
+     * Emits a status event of a run.
+     *
+     * The event is tagged with the run (see {@see RunContext::tag()}). It goes to
+     * the emitter of the top-level run, so a nested run's events reach the
+     * consumer of the whole request. A nested run on a client whose emitter is a
+     * different one also emits the untagged event to that emitter, as it did before
+     * runs existed.
+     *
+     * @param RunContext $run The run the event belongs to.
+     * @param string $status A {@see Status} constant.
+     * @param array<string, mixed> $context The event data.
+     */
+    private function emitStatus(RunContext $run, string $status, array $context = []): void {
+        $sink = $run->getEventSink() ?? $this->statusEmitter;
+
+        if ($run->getDepth() > 0 && $sink !== $this->statusEmitter) {
+            $this->statusEmitter->emit($status, $context);
+        }
+
+        $sink->emit($status, $run->tag($context));
+    }
+
+    /**
+     * Records what a parsed response cost on the trace of the run.
+     *
+     * @param RunContext $run The run the response belongs to.
+     * @param ChatResponse $response The parsed response of one request.
+     */
+    private function recordResponse(RunContext $run, ChatResponse $response): void {
+        $run->getTrace()->recordUsage($response->getUsage());
+        $run->getTrace()->recordCost($this->calculateCost($response->getModel(), $response->getUsage()));
+    }
+
+    /**
+     * Returns the context of the run that is starting.
+     *
+     * A context passed in {@see ChatOption::RUN_CONTEXT} belongs to a nested run
+     * started by a tool and is used as is, after its depth is checked against the
+     * limit of its tree. Otherwise this is a top-level run and a new root context
+     * is created with the run's cancellation token and the limits from
+     * {@see ChatOption::MAX_AGENT_DEPTH} and {@see ChatOption::MAX_AGENT_CALLS}.
+     *
+     * @param array<string, mixed> $options The chat options.
+     *
+     * @return RunContext The context of this run.
+     *
+     * @throws \WebFiori\Ai\Exception\RunLimitException If the given context is deeper than its tree allows.
+     * @throws InvalidConfigException If a limit option is not a non-negative integer.
+     */
+    private function resolveRunContext(array $options): RunContext {
+        $context = $options[ChatOption::RUN_CONTEXT] ?? null;
+
+        if ($context instanceof RunContext) {
+            // The limits of the tree were fixed by its top-level run. A nested run
+            // started with a context that is already too deep does not start.
+            $limit = $context->getDepth() > 0
+                ? $context->getStats()->findExceededLimit($context->getDepth())
+                : null;
+
+            if ($limit !== null) {
+                throw $limit->toException($context->getAgent());
+            }
+
+            return $context;
+        }
+
+        return RunContext::root(
+            $this->cancellationFrom($options),
+            new RunStats(
+                $this->limitOption($options, ChatOption::MAX_AGENT_DEPTH),
+                $this->limitOption($options, ChatOption::MAX_AGENT_CALLS)
+            ),
+            $this->statusEmitter
+        );
+    }
+
+    /**
      * Runs the non-streaming final synthesis pass (ADR-0059).
      *
      * Issues one request with tools removed so the model produces a text answer
@@ -2644,13 +2806,13 @@ abstract class AbstractClient implements ProviderInterface {
      *
      * @return ChatResponse The synthesized text response.
      */
-    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken): ChatResponse {
+    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run): ChatResponse {
         $cancellationToken?->throwIfCancelled();
 
         $synthMessages = $this->synthesisMessages($messages, $options);
         $synthOptions = $this->synthesisOptions($options);
 
-        $this->statusEmitter->emit(Status::FINAL_SYNTHESIS, ['model' => $model]);
+        $this->emitStatus($run, Status::FINAL_SYNTHESIS, ['model' => $model]);
         $this->logInfo('Final synthesis pass (tool loop hit iteration cap)', [
             'provider' => $this->getName(),
             'model' => $model,
@@ -2664,9 +2826,12 @@ abstract class AbstractClient implements ProviderInterface {
         $request = $this->buildChatRequest($synthMessages, $synthOptions)
             ->withCancellationToken($cancellationToken);
         $httpResponse = $this->sendRequest($request);
+        $run->getTrace()->recordRequest();
         $this->handleErrorResponse($httpResponse);
+        $response = $this->parseChatResponse($httpResponse);
+        $this->recordResponse($run, $response);
 
-        return $this->parseChatResponse($httpResponse);
+        return $response;
     }
 
     /**

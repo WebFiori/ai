@@ -99,6 +99,26 @@ final class ChatOption {
     public const JSON_SCHEMA = 'json_schema';
 
     /**
+     * The maximum number of agent runs in one request, across all nesting levels.
+     *
+     * Read only by the top-level run. When it is reached, an AgentTool does not
+     * run its agent and returns an error result to the model instead, so the model
+     * can answer with what it has. Off (null) by default. See ADR-0064.
+     */
+    public const MAX_AGENT_CALLS = 'max_agent_calls';
+
+    /**
+     * The maximum nesting depth of runs in one request.
+     *
+     * 1 allows agents called by the top-level run but no agent inside an agent;
+     * 0 allows no nested run. Read only by the top-level run. An AgentTool that
+     * would go deeper returns an error result to the model. A nested chat() that
+     * a tool handler starts with a child context deeper than the limit throws a
+     * RunLimitException. Off (null) by default. See ADR-0064.
+     */
+    public const MAX_AGENT_DEPTH = 'max_agent_depth';
+
+    /**
      * Maximum number of tokens to generate in the response.
      */
     public const MAX_TOKENS = 'max_tokens';
@@ -152,6 +172,18 @@ final class ChatOption {
      * A unique identifier for the request, used in logging and metrics.
      */
     public const REQUEST_ID = 'request_id';
+
+    /**
+     * The RunContext of the run this call belongs to.
+     *
+     * Pass it to a nested chat() or streamChat() call that is started from a
+     * tool, normally one derived with RunContext::child(), so the nested run is
+     * attributed to its parent. When absent, the call is a top-level run and
+     * creates its own root context. See ADR-0064.
+     *
+     * @see \WebFiori\Ai\Run\RunContext
+     */
+    public const RUN_CONTEXT = 'run_context';
 
     /**
      * Stop sequences that cause the model to stop generating.

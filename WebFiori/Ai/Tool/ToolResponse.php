@@ -49,6 +49,12 @@ class ToolResponse {
      */
     private bool $isError;
     /**
+     * Whether this result is the final answer of the run.
+     *
+     * @var bool
+     */
+    private bool $isFinal;
+    /**
      * The content parts carrying multimodal content.
      *
      * @var ContentPart[]
@@ -70,11 +76,14 @@ class ToolResponse {
      *        for multimodal tool responses.
      * @param bool $isError Whether this response represents a tool failure.
      *        Defaults to false so existing usages remain successful results.
+     * @param bool $isFinal Whether this result is the final answer of the run. An
+     *        error result is never final.
      */
-    public function __construct(string $text, array $parts = [], bool $isError = false) {
+    public function __construct(string $text, array $parts = [], bool $isError = false, bool $isFinal = false) {
         $this->text = $text;
         $this->parts = $parts;
         $this->isError = $isError;
+        $this->isFinal = $isFinal && !$isError;
     }
 
     /**
@@ -107,6 +116,29 @@ class ToolResponse {
     }
 
     /**
+     * Creates a ToolResponse whose text is the final answer of the run.
+     *
+     * When every tool call of one loop iteration returns a final result, the tool
+     * loop ends without sending another request to the model. The text becomes the
+     * content of the returned response (the texts of several final results are
+     * joined with a blank line), and its finish reason is
+     * {@see \WebFiori\Ai\ChatResponse::FINISH_TOOL_FINAL}. When only some
+     * results of an iteration are final, the loop continues as usual and the text
+     * is sent to the model like any other result.
+     *
+     * Content parts are kept for the model in that case, but only the text becomes
+     * the final answer.
+     *
+     * @param string $text The final answer.
+     * @param ContentPart[] $parts Optional content parts.
+     *
+     * @return self A final response.
+     */
+    public static function final(string $text, array $parts = []): self {
+        return new self($text, $parts, false, true);
+    }
+
+    /**
      * Returns the content parts carrying multimodal content.
      *
      * @return ContentPart[] The content parts, or empty array if text-only.
@@ -136,6 +168,15 @@ class ToolResponse {
      */
     public function isError(): bool {
         return $this->isError;
+    }
+
+    /**
+     * Returns whether this result is the final answer of the run.
+     *
+     * @return bool True if created with {@see final()}.
+     */
+    public function isFinal(): bool {
+        return $this->isFinal;
     }
 
     /**

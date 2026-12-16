@@ -1,0 +1,169 @@
+<?php
+
+/**
+ * This file is licensed under MIT License.
+ *
+ * Copyright (c) 2026-present WebFiori Framework.
+ *
+ * For more information on the license, please visit:
+ * https://github.com/WebFiori/ai/blob/main/LICENSE
+ */
+namespace WebFiori\Ai\Run;
+
+/**
+ * Mutable state shared by every run of one run tree.
+ *
+ * A top-level `chat()` or `streamChat()` creates one instance. Each nested
+ * run created through {@see RunContext::child()} receives the same instance, so
+ * counters and collected results cover the whole tree. See ADR-0064.
+ *
+ * @author Ibrahim
+ */
+class RunStats {
+    /**
+     * Number of agent runs started so far in the tree.
+     *
+     * @var int
+     */
+    private int $agentCalls = 0;
+    /**
+     * Number of runs started so far per agent name.
+     *
+     * @var array<string, int>
+     */
+    private array $callsByAgent = [];
+    /**
+     * Maximum number of agent runs allowed in the tree, or null for no limit.
+     *
+     * @var int|null
+     */
+    private ?int $maxAgentCalls;
+
+    /**
+     * Maximum nesting depth allowed in the tree, or null for no limit.
+     *
+     * @var int|null
+     */
+    private ?int $maxDepth;
+
+    /**
+     * Results of the nested runs, in the order they were added.
+     *
+     * @var RunResult[]
+     */
+    private array $results = [];
+
+    /**
+     * Creates the shared state of a run tree.
+     *
+     * @param int|null $maxDepth The maximum nesting depth, or null for no limit.
+     * @param int|null $maxAgentCalls The maximum number of agent runs, or null for no limit.
+     */
+    public function __construct(?int $maxDepth = null, ?int $maxAgentCalls = null) {
+        $this->maxDepth = $maxDepth;
+        $this->maxAgentCalls = $maxAgentCalls;
+    }
+
+    /**
+     * Adds the result of a finished nested run.
+     *
+     * @param RunResult $result The result to add.
+     */
+    public function addResult(RunResult $result): void {
+        $this->results[] = $result;
+    }
+
+    /**
+     * Returns the limit that a new nested run would exceed, if any.
+     *
+     * Checks the depth limit, then the limit of agent runs in the tree, then the
+     * limit of runs of the given agent. A run that is not an agent (no agent
+     * name) is checked against the depth limit only.
+     *
+     * @param int $depth The depth the new run would have.
+     * @param string|null $agent The agent name of the new run, or null.
+     * @param int|null $maxCallsOfAgent The maximum number of runs of that agent in
+     *        the tree, or null for no limit.
+     *
+     * @return RunLimit|null The limit that would be exceeded, or null when the run may start.
+     */
+    public function findExceededLimit(int $depth, ?string $agent = null, ?int $maxCallsOfAgent = null): ?RunLimit {
+        if ($this->maxDepth !== null && $depth > $this->maxDepth) {
+            return new RunLimit(RunLimit::DEPTH, $this->maxDepth);
+        }
+
+        if ($agent === null) {
+            return null;
+        }
+
+        if ($this->maxAgentCalls !== null && $this->agentCalls >= $this->maxAgentCalls) {
+            return new RunLimit(RunLimit::CALLS, $this->maxAgentCalls);
+        }
+
+        if ($maxCallsOfAgent !== null && $this->getAgentCallsOf($agent) >= $maxCallsOfAgent) {
+            return new RunLimit(RunLimit::AGENT_CALLS, $maxCallsOfAgent);
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns the number of agent runs started so far in the tree.
+     *
+     * @return int The count.
+     */
+    public function getAgentCalls(): int {
+        return $this->agentCalls;
+    }
+
+    /**
+     * Returns the number of runs of one agent started so far in the tree.
+     *
+     * @param string $agent The agent name.
+     *
+     * @return int The count.
+     */
+    public function getAgentCallsOf(string $agent): int {
+        return $this->callsByAgent[$agent] ?? 0;
+    }
+
+    /**
+     * Returns the maximum number of agent runs allowed in the tree.
+     *
+     * @return int|null The limit, or null when there is none.
+     */
+    public function getMaxAgentCalls(): ?int {
+        return $this->maxAgentCalls;
+    }
+
+    /**
+     * Returns the maximum nesting depth allowed in the tree.
+     *
+     * @return int|null The limit, or null when there is none.
+     */
+    public function getMaxDepth(): ?int {
+        return $this->maxDepth;
+    }
+
+    /**
+     * Returns the results of the nested runs added so far.
+     *
+     * @return RunResult[] The results, in the order they were added.
+     */
+    public function getResults(): array {
+        return $this->results;
+    }
+
+    /**
+     * Counts one more agent run in the tree.
+     *
+     * @param string $agent The name of the agent that runs.
+     *
+     * @return int The number of agent runs including this one.
+     */
+    public function recordAgentCall(string $agent): int {
+        $this->callsByAgent[$agent] = $this->getAgentCallsOf($agent) + 1;
+
+        return ++$this->agentCalls;
+    }
+}
