@@ -15,6 +15,7 @@
  *   gemini3   — Gemini 3.x / Interactions API only
  *   bedrock   — Bedrock only
  *   fallback  — FallbackProvider only
+ *   multiagent — multi-agent runs (Gemini parent, Anthropic agent)
  *
  * Examples:
  *   source keys/env.sh && php live/run.php
@@ -37,6 +38,7 @@ $suites = [
     'streamtools' => 'live/17-streaming-tool-loop.php',
     'cachedtokens' => 'live/18-cached-tokens.php',
     'midlooptruncation' => 'live/19-google-midloop-truncation.php',
+    'multiagent' => 'live/20-multi-agent-runs.php',
 ];
 
 $rootDir = __DIR__.'/..';
