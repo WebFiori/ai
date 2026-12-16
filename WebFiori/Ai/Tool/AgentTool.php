@@ -15,6 +15,7 @@ use WebFiori\Ai\ChatOption;
 use WebFiori\Ai\Message;
 use WebFiori\Ai\Provider\ProviderInterface;
 use WebFiori\Ai\Role;
+use WebFiori\Ai\Run\RunContext;
 use WebFiori\Ai\Status;
 
 /**
@@ -27,7 +28,7 @@ use WebFiori\Ai\Status;
  *
  * @author Ibrahim
  */
-class AgentTool implements ToolInterface {
+class AgentTool implements RunAwareToolInterface {
     /**
      * Conversation messages used in FULL_HISTORY mode.
      *
@@ -35,7 +36,8 @@ class AgentTool implements ToolInterface {
      */
     private array $conversationContext;
     /**
-     * Cancellation token of the outer run, injected per run by the tool loop.
+     * Cancellation token used when the tool is run through execute() instead of
+     * the tool loop.
      *
      * @var CancellationToken|null
      */
@@ -134,11 +136,12 @@ class AgentTool implements ToolInterface {
     }
 
     /**
-     * Executes the agent tool by delegating the task to the sub-agent.
+     * Executes the agent tool outside of a tool loop.
      *
-     * Builds the message list based on the configured strategy, merges
-     * any tools from the profile into the options, and invokes the
-     * provider's chat() method.
+     * Runs the sub-agent as a top-level run that uses the token set with
+     * {@see setCancellationToken()}. The tool loop does not call this method. It
+     * calls {@see executeInRun()}, so a subclass that changes behavior must
+     * override that method.
      *
      * @param array<string, mixed> $arguments The arguments provided by the AI model.
      *        Must include a 'task' key with the delegated task string.
@@ -146,6 +149,25 @@ class AgentTool implements ToolInterface {
      * @return string|ToolResponse The sub-agent's response content.
      */
     public function execute(array $arguments): string|ToolResponse {
+        return $this->executeInRun($arguments, RunContext::root($this->cancellationToken));
+    }
+
+    /**
+     * Executes the agent tool as part of a run by delegating the task to the sub-agent.
+     *
+     * Builds the message list based on the configured strategy, merges
+     * any tools from the profile into the options, and invokes the
+     * provider's chat() method as a nested run of the given context. The token
+     * and the nesting come from the context, so the same instance can run inside
+     * itself without one run affecting the other.
+     *
+     * @param array<string, mixed> $arguments The arguments provided by the AI model.
+     *        Must include a 'task' key with the delegated task string.
+     * @param RunContext $run The run that called this tool.
+     *
+     * @return string|ToolResponse The sub-agent's response content.
+     */
+    public function executeInRun(array $arguments, RunContext $run): string|ToolResponse {
         $task = $arguments['task'];
 
         $boundaries = $this->profile->getDomainBoundaries();
@@ -189,9 +211,13 @@ class AgentTool implements ToolInterface {
 
         // The outer run's token wins over one set in the constructor options,
         // so cancelling the outer run reaches the nested chat() call.
-        if ($this->cancellationToken !== null) {
-            $options[ChatOption::CANCELLATION_TOKEN] = $this->cancellationToken;
+        if ($run->getCancellationToken() !== null) {
+            $options[ChatOption::CANCELLATION_TOKEN] = $run->getCancellationToken();
         }
+
+        // The nested run is a child of the calling run: one level deeper, counted
+        // as an agent call, and sharing its limits and results.
+        $options[ChatOption::RUN_CONTEXT] = $run->child($this->name);
 
         if (!empty($profileTools)) {
             $options[ChatOption::TOOLS] = $profileTools;
@@ -314,11 +340,13 @@ class AgentTool implements ToolInterface {
     }
 
     /**
-     * Sets the cancellation token of the outer run for the next execution.
+     * Sets the cancellation token used when the tool runs through execute().
      *
-     * The tool loop sets this before each execution and clears it afterwards,
-     * so the nested agent run is aborted when the outer run is cancelled. When
-     * set, it takes precedence over a token supplied in the constructor options.
+     * The tool loop no longer uses this method. It passes the token of the run to
+     * {@see executeInRun()}. When a token is set, it takes precedence over a
+     * token supplied in the constructor options.
+     *
+     * @deprecated Pass a run context to {@see executeInRun()} instead.
      *
      * @param CancellationToken|null $token The outer run's token, or null to clear.
      */

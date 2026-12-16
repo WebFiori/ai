@@ -154,6 +154,18 @@ final class ChatOption {
     public const REQUEST_ID = 'request_id';
 
     /**
+     * The RunContext of the run this call belongs to.
+     *
+     * Pass it to a nested chat() or streamChat() call that is started from a
+     * tool, normally one derived with RunContext::child(), so the nested run is
+     * attributed to its parent. When absent, the call is a top-level run and
+     * creates its own root context. See ADR-0064.
+     *
+     * @see \WebFiori\Ai\Run\RunContext
+     */
+    public const RUN_CONTEXT = 'run_context';
+
+    /**
      * Stop sequences that cause the model to stop generating.
      */
     public const STOP = 'stop';

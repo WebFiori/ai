@@ -56,6 +56,7 @@ use WebFiori\Ai\Redaction\RedactionConfig;
 use WebFiori\Ai\Redaction\RedactionService;
 use WebFiori\Ai\RetryConfig;
 use WebFiori\Ai\Role;
+use WebFiori\Ai\Run\RunContext;
 use WebFiori\Ai\Status;
 use WebFiori\Ai\StatusEmitterInterface;
 use WebFiori\Ai\Temperature\ChatContext;
@@ -65,6 +66,7 @@ use WebFiori\Ai\Tool\AgentMessageStrategy;
 use WebFiori\Ai\Tool\AgentTool;
 use WebFiori\Ai\Tool\DomainBoundaries;
 use WebFiori\Ai\Tool\RememberStrategyInterface;
+use WebFiori\Ai\Tool\RunAwareToolInterface;
 use WebFiori\Ai\Tool\ToolCall;
 use WebFiori\Ai\Tool\ToolInterface;
 use WebFiori\Ai\Tool\ToolResponse;
@@ -387,6 +389,7 @@ abstract class AbstractClient implements ProviderInterface {
                 $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
                 $formattedCount = count($messages); // Track how many messages are already formatted
                 $cancellationToken = $this->cancellationFrom($options);
+                $run = $this->resolveRunContext($options);
 
                 while ($response->hasToolCalls() && $iteration < $maxIterations) {
                     // Abort promptly if cancelled between iterations (e.g. during
@@ -399,7 +402,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $messages[] = $response->getMessage();
 
                     $toolCalls = $response->getMessage()->getToolCalls();
-                    $toolResults = $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $cancellationToken);
+                    $toolResults = $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $run);
 
                     foreach ($toolResults as $toolCallId => $result) {
                         $this->logDebug('Tool executed', [
@@ -1689,6 +1692,7 @@ abstract class AbstractClient implements ProviderInterface {
         $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
         $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
         $cancellationToken = $this->cancellationFrom($options);
+        $run = $this->resolveRunContext($options);
         $iteration = 0;
 
         // Usage of the tool-call turns that came before the response handed to
@@ -1785,7 +1789,7 @@ abstract class AbstractClient implements ProviderInterface {
                 $turnResponse->getMessage()->getToolCalls(),
                 $parallelTools,
                 $messages,
-                $cancellationToken
+                $run
             );
 
             foreach ($toolResults as $toolCallId => $result) {
@@ -1991,11 +1995,14 @@ abstract class AbstractClient implements ProviderInterface {
      * @param ToolCall[] $toolCalls The tool calls to execute.
      * @param bool $parallel Reserved for future parallel execution support.
      * @param Message[] $messages The current conversation messages for context injection.
+     * @param RunContext $run The run the tool calls belong to. Tools that implement
+     *        {@see RunAwareToolInterface} receive it with the id of their tool call.
      *
      * @return array<string, array{name: string, output: string, duration_ms: int, ok: bool}> Results keyed by tool call ID.
      */
-    private function executeTools(array $tools, array $toolCalls, bool $parallel, array $messages = [], ?CancellationToken $cancellationToken = null): array {
+    private function executeTools(array $tools, array $toolCalls, bool $parallel, array $messages, RunContext $run): array {
         $results = [];
+        $cancellationToken = $run->getCancellationToken();
         $overallStart = microtime(true);
 
         foreach ($toolCalls as $toolCall) {
@@ -2042,13 +2049,13 @@ abstract class AbstractClient implements ProviderInterface {
                 $output = json_encode(['error' => $error]);
             } else {
                 try {
-                    // Propagate the outer run's token so cancelling it also
-                    // aborts the nested agent run.
-                    if ($tool instanceof AgentTool) {
-                        $tool->setCancellationToken($cancellationToken);
-                    }
-
-                    $output = $tool->execute($toolCall->getArguments());
+                    // Tools that implement RunAwareToolInterface receive the run,
+                    // which carries the cancellation token and the nesting to
+                    // any nested agent run. The run is an argument, not state on
+                    // the tool, so one tool instance can run inside itself.
+                    $output = $tool instanceof RunAwareToolInterface
+                        ? $tool->executeInRun($toolCall->getArguments(), $run->withToolCall($toolCallId))
+                        : $tool->execute($toolCall->getArguments());
 
                     // Deterministic failure signal via ToolResponse::error().
                     if ($output instanceof ToolResponse && $output->isError()) {
@@ -2082,12 +2089,6 @@ abstract class AbstractClient implements ProviderInterface {
                         'exception_class' => $exceptionClass,
                         'error' => $error,
                     ]);
-                } finally {
-                    // Per-run state: never leave a (possibly cancelled) token
-                    // on a long-lived AgentTool.
-                    if ($tool instanceof AgentTool) {
-                        $tool->setCancellationToken(null);
-                    }
                 }
             }
 
@@ -2627,6 +2628,27 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $messages;
+    }
+
+    /**
+     * Returns the context of the run that is starting.
+     *
+     * A context passed in {@see ChatOption::RUN_CONTEXT} belongs to a nested run
+     * started by a tool and is used as is. Otherwise this is a top-level run and a
+     * new root context is created with the run's cancellation token.
+     *
+     * @param array<string, mixed> $options The chat options.
+     *
+     * @return RunContext The context of this run.
+     */
+    private function resolveRunContext(array $options): RunContext {
+        $context = $options[ChatOption::RUN_CONTEXT] ?? null;
+
+        if ($context instanceof RunContext) {
+            return $context;
+        }
+
+        return RunContext::root($this->cancellationFrom($options));
     }
 
     /**

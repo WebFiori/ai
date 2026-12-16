@@ -1,0 +1,81 @@
+<?php
+namespace WebFiori\Tests\Ai\Run;
+
+use PHPUnit\Framework\TestCase;
+use WebFiori\Ai\Run\RunResult;
+use WebFiori\Ai\Usage;
+
+/**
+ * RunResult: the serializable outcome of a nested run (ADR-0064, section 6).
+ */
+class RunResultTest extends TestCase {
+    public function testFromArrayIgnoresUsageThatIsNotAnArray(): void {
+        $restored = RunResult::fromArray(['usage' => 'broken']);
+
+        $this->assertNull($restored->getUsage());
+    }
+
+    public function testFromArrayNormalizesToolCallEntries(): void {
+        $restored = RunResult::fromArray(['tool_calls' => [['name' => 'lookup', 'ok' => 1], []]]);
+
+        $this->assertSame([['name' => 'lookup', 'ok' => true], ['name' => '', 'ok' => false]], $restored->getToolCalls());
+    }
+
+    public function testFromArrayOfOldOrEmptyDataFallsBackToEmptyValues(): void {
+        $restored = RunResult::fromArray([]);
+
+        $this->assertSame('', $restored->getAgent());
+        $this->assertSame('', $restored->getModel());
+        $this->assertNull($restored->getUsage());
+        $this->assertSame(0, $restored->getRequestCount());
+        $this->assertSame([], $restored->getToolCalls());
+        $this->assertSame(0, $restored->getDurationMs());
+    }
+
+    public function testFromArrayRestoresNullUsage(): void {
+        $restored = RunResult::fromArray((new RunResult('a', 'm', null, 1, [], 1))->toArray());
+
+        $this->assertNull($restored->getUsage());
+    }
+
+    public function testFromArrayRestoresWhatToArrayWrote(): void {
+        $original = new RunResult('billing', 'gpt-4o', new Usage(100, 20, 40, 10), 3, [['name' => 'lookup', 'ok' => true], ['name' => 'save', 'ok' => false]], 250);
+
+        $restored = RunResult::fromArray($original->toArray());
+
+        $this->assertEquals($original, $restored);
+        $this->assertSame($original->toArray(), $restored->toArray());
+    }
+    public function testGettersReturnWhatWasGiven(): void {
+        $usage = new Usage(100, 20);
+        $calls = [['name' => 'lookup', 'ok' => true], ['name' => 'save', 'ok' => false]];
+
+        $result = new RunResult('billing', 'gpt-4o', $usage, 3, $calls, 250);
+
+        $this->assertSame('billing', $result->getAgent());
+        $this->assertSame('gpt-4o', $result->getModel());
+        $this->assertSame($usage, $result->getUsage());
+        $this->assertSame(3, $result->getRequestCount());
+        $this->assertSame($calls, $result->getToolCalls());
+        $this->assertSame(250, $result->getDurationMs());
+    }
+
+    public function testToArrayHasTheDocumentedShape(): void {
+        $result = new RunResult('billing', 'gpt-4o', new Usage(100, 20, 40, 10), 3, [['name' => 'lookup', 'ok' => true]], 250);
+
+        $this->assertSame([
+            'agent' => 'billing',
+            'model' => 'gpt-4o',
+            'usage' => ['prompt_tokens' => 100, 'completion_tokens' => 20, 'cached_tokens' => 40, 'cache_write_tokens' => 10],
+            'request_count' => 3,
+            'tool_calls' => [['name' => 'lookup', 'ok' => true]],
+            'duration_ms' => 250,
+        ], $result->toArray());
+    }
+
+    public function testToArrayWritesNullUsageWhenNoneWasReported(): void {
+        $result = new RunResult('billing', 'gpt-4o', null, 1, [], 5);
+
+        $this->assertNull($result->toArray()['usage']);
+    }
+}
