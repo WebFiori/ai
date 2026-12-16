@@ -10,6 +10,7 @@
  */
 namespace WebFiori\Ai\Run;
 
+use WebFiori\Ai\CostResult;
 use WebFiori\Ai\Usage;
 
 /**
@@ -27,6 +28,12 @@ class RunResult {
      * @var string
      */
     private string $agent;
+    /**
+     * Cost of the run, or null when pricing is not configured.
+     *
+     * @var CostResult|null
+     */
+    private ?CostResult $cost;
     /**
      * Run time in milliseconds.
      *
@@ -80,6 +87,8 @@ class RunResult {
      * @param string|null $error The message of the error that ended the run, or
      *        null when it finished normally. A failed run still reports the
      *        usage of the requests it sent before failing.
+     * @param CostResult|null $cost The cost of the run in the currency of the
+     *        provider that ran it, or null when pricing is not configured.
      */
     public function __construct(
         string $agent,
@@ -88,7 +97,8 @@ class RunResult {
         int $requestCount,
         array $toolCalls,
         int $durationMs,
-        ?string $error = null
+        ?string $error = null,
+        ?CostResult $cost = null
     ) {
         $this->agent = $agent;
         $this->model = $model;
@@ -97,6 +107,7 @@ class RunResult {
         $this->toolCalls = $toolCalls;
         $this->durationMs = $durationMs;
         $this->error = $error;
+        $this->cost = $cost;
     }
 
     /**
@@ -123,7 +134,8 @@ class RunResult {
             (int) ($data['request_count'] ?? 0),
             $toolCalls,
             (int) ($data['duration_ms'] ?? 0),
-            isset($data['error']) ? (string) $data['error'] : null
+            isset($data['error']) ? (string) $data['error'] : null,
+            isset($data['cost']) && is_array($data['cost']) ? CostResult::fromArray($data['cost']) : null
         );
     }
 
@@ -134,6 +146,15 @@ class RunResult {
      */
     public function getAgent(): string {
         return $this->agent;
+    }
+
+    /**
+     * Returns the cost of the run.
+     *
+     * @return CostResult|null The cost, or null when pricing is not configured.
+     */
+    public function getCost(): ?CostResult {
+        return $this->cost;
     }
 
     /**
@@ -204,6 +225,7 @@ class RunResult {
             'tool_calls' => $this->toolCalls,
             'duration_ms' => $this->durationMs,
             'error' => $this->error,
+            'cost' => $this->cost?->toArray(),
         ];
     }
 }

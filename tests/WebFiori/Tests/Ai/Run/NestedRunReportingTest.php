@@ -4,9 +4,11 @@ namespace WebFiori\Tests\Ai\Run;
 use PHPUnit\Framework\TestCase;
 use WebFiori\Ai\ChatOption;
 use WebFiori\Ai\ChatResponse;
+use WebFiori\Ai\CostResult;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpResponse;
 use WebFiori\Ai\Message;
+use WebFiori\Ai\PricingConfig;
 use WebFiori\Ai\Provider\Fallback\FallbackProvider;
 use WebFiori\Ai\Provider\OpenAI\OpenAIClient;
 use WebFiori\Ai\Provider\OpenAI\OpenAIClientConfig;
@@ -50,6 +52,23 @@ class NestedRunReportingTest extends TestCase {
         $this->assertSame(2, $run->getRequestCount(), 'the failed request was sent too');
         $this->assertSame([['name' => 'lookup', 'ok' => true]], $run->getToolCalls());
         $this->assertEquals(new Usage(350, 35), $response->getTotalUsage(), 'the failed run still counts');
+    }
+
+    public function testAFailedAgentRunStillReportsWhatItsRequestsCost(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->toolCall('s1', 'lookup', 50, 5));
+        $sub->addResponse(new HttpResponse(500, [], json_encode(['error' => ['message' => 'down']])));
+        $subClient = $this->client($sub);
+        $subClient->setPricing(new PricingConfig(['gpt-4o' => ['input' => 1.0, 'output' => 4.0]]));
+        $agent = new AgentTool('billing', 'Billing', $subClient, new AgentProfile(identity: 'x', tools: [$this->okTool('lookup')]));
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 1, 1));
+        $parent->addResponse($this->text('final', 1, 1));
+
+        $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $this->assertNotNull($response->getNestedRuns()[0]->getError());
+        $this->assertEqualsWithDelta(0.00007, $response->getNestedRuns()[0]->getCost()->getTotal(), 1e-12);
     }
 
     public function testAFailureAfterSeveralRequestsCountsAllOfThem(): void {
@@ -99,6 +118,41 @@ class NestedRunReportingTest extends TestCase {
         $this->assertEquals(new Usage(20, 2), $response->getTotalUsage(), 'a run without usage adds nothing');
     }
 
+    public function testAnAgentOnACustomProviderFallsBackToTheCostOfItsResponse(): void {
+        $provider = new class('custom', 'x') extends CapturingMockProvider
+        {
+            public function chat(array $messages, array $options = []): ChatResponse {
+                $response = parent::chat($messages, $options);
+                $response->setCost(new CostResult(0.5, 0.25, 'custom-model'));
+
+                return $response;
+            }
+        };
+        $agent = new AgentTool('custom', 'Custom', $provider, 'You are custom.');
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'custom', 1, 1));
+        $parent->addResponse($this->text('final', 1, 1));
+
+        $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $this->assertEqualsWithDelta(0.75, $response->getNestedRuns()[0]->getCost()->getTotal(), 1e-12);
+    }
+
+    public function testAnAgentWithoutPricingReportsNoCostAndTheTotalIsTheParents(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->text('billing answer', 70, 7));
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 100, 10));
+        $parent->addResponse($this->text('final', 200, 20));
+        $parentClient = $this->client($parent);
+        $parentClient->setPricing(new PricingConfig(['gpt-4o' => ['input' => 2.0, 'output' => 8.0]]));
+
+        $response = $parentClient->chat([new Message('user', 'go')], $this->options([$this->agent('billing', $sub)]));
+
+        $this->assertNull($response->getNestedRuns()[0]->getCost());
+        $this->assertEqualsWithDelta($response->getCost()->getTotal(), $response->getTotalCost()->getTotal(), 1e-12);
+    }
+
     public function testASuccessfulAgentRunHasNoError(): void {
         $sub = $this->http();
         $sub->addResponse($this->text('ok', 1, 1));
@@ -109,6 +163,26 @@ class NestedRunReportingTest extends TestCase {
         $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$this->agent('billing', $sub)]));
 
         $this->assertNull($response->getNestedRuns()[0]->getError());
+    }
+
+    public function testEachAgentRunIsPricedByTheProviderThatRanIt(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->toolCall('s1', 'lookup', 50, 5));
+        $sub->addResponse($this->text('billing answer', 70, 7));
+        $subClient = $this->client($sub);
+        $subClient->setPricing(new PricingConfig(['gpt-4o' => ['input' => 1.0, 'output' => 4.0]]));
+        $agent = new AgentTool('billing', 'Billing', $subClient, new AgentProfile(identity: 'You handle billing.', tools: [$this->okTool('lookup')]));
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 100, 10));
+        $parent->addResponse($this->text('final', 200, 20));
+        $parentClient = $this->client($parent);
+        $parentClient->setPricing(new PricingConfig(['gpt-4o' => ['input' => 2.0, 'output' => 8.0]]));
+
+        $response = $parentClient->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $this->assertEqualsWithDelta(0.00084, $response->getCost()->getTotal(), 1e-12, 'getCost() is the parent\'s own 300/30 tokens');
+        $this->assertEqualsWithDelta(0.000168, $response->getNestedRuns()[0]->getCost()->getTotal(), 1e-12, 'the agent\'s 120/12 tokens at its own prices');
+        $this->assertEqualsWithDelta(0.001008, $response->getTotalCost()->getTotal(), 1e-12);
     }
 
     public function testEveryAgentCallGetsItsOwnResultInCallOrder(): void {
@@ -372,6 +446,25 @@ class NestedRunReportingTest extends TestCase {
 
         $this->assertSame([], $completed->getNestedRuns());
         $this->assertEquals(new Usage(3, 3), $completed->getUsage(), 'the earlier turn and the final turn');
+    }
+
+    public function testTotalCostIsNullWhenAnAgentIsPricedInAnotherCurrency(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->text('billing answer', 70, 7));
+        $subClient = $this->client($sub);
+        $subClient->setPricing(new PricingConfig(['gpt-4o' => ['input' => 1.0, 'output' => 4.0]], 'EUR'));
+        $agent = new AgentTool('billing', 'Billing', $subClient, 'You handle billing.');
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 100, 10));
+        $parent->addResponse($this->text('final', 200, 20));
+        $parentClient = $this->client($parent);
+        $parentClient->setPricing(new PricingConfig(['gpt-4o' => ['input' => 2.0, 'output' => 8.0]]));
+
+        $response = $parentClient->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $this->assertNull($response->getTotalCost());
+        $this->assertSame('EUR', $response->getNestedRuns()[0]->getCost()->getCurrency());
+        $this->assertSame('USD', $response->getCost()->getCurrency());
     }
 
     // ---- the trace of a run -----------------------------------------------------

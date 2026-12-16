@@ -384,7 +384,7 @@ abstract class AbstractClient implements ProviderInterface {
             $run->getTrace()->recordRequest();
             $this->handleErrorResponse($httpResponse);
             $response = $this->parseChatResponse($httpResponse);
-            $run->getTrace()->recordUsage($response->getUsage());
+            $this->recordResponse($run, $response);
             $requestUsages = [$response->getUsage()];
 
             $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
@@ -476,7 +476,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $run->getTrace()->recordRequest();
                     $this->handleErrorResponse($httpResponse);
                     $response = $this->parseChatResponse($httpResponse);
-                    $run->getTrace()->recordUsage($response->getUsage());
+                    $this->recordResponse($run, $response);
                     $requestUsages[] = $response->getUsage();
                 }
 
@@ -2630,6 +2630,17 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Records what a parsed response cost on the trace of the run.
+     *
+     * @param RunContext $run The run the response belongs to.
+     * @param ChatResponse $response The parsed response of one request.
+     */
+    private function recordResponse(RunContext $run, ChatResponse $response): void {
+        $run->getTrace()->recordUsage($response->getUsage());
+        $run->getTrace()->recordCost($this->calculateCost($response->getModel(), $response->getUsage()));
+    }
+
+    /**
      * Returns the context of the run that is starting.
      *
      * A context passed in {@see ChatOption::RUN_CONTEXT} belongs to a nested run
@@ -2688,7 +2699,7 @@ abstract class AbstractClient implements ProviderInterface {
         $run->getTrace()->recordRequest();
         $this->handleErrorResponse($httpResponse);
         $response = $this->parseChatResponse($httpResponse);
-        $run->getTrace()->recordUsage($response->getUsage());
+        $this->recordResponse($run, $response);
 
         return $response;
     }

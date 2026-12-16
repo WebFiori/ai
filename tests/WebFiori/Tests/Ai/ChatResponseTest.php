@@ -12,6 +12,7 @@ namespace WebFiori\Tests\Ai;
 
 use PHPUnit\Framework\TestCase;
 use WebFiori\Ai\ChatResponse;
+use WebFiori\Ai\CostResult;
 use WebFiori\Ai\Message;
 use WebFiori\Ai\Tool\ToolCall;
 use WebFiori\Ai\Usage;
@@ -165,5 +166,56 @@ class ChatResponseTest extends TestCase {
 
         $this->assertCount(1, $restored->getNestedRuns());
         $this->assertSame('a', $restored->getNestedRuns()[0]->getAgent());
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalCostAddsOwnCostAndNestedRunCosts() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', null, null, null, [
+            new RunResult('a', 'm1', null, 1, [], 1, null, new CostResult(1.0, 0.5, 'm1')),
+            new RunResult('b', 'm2', null, 1, [], 1, null, null),
+        ]);
+        $response->setCost(new CostResult(2.0, 1.0, 'm'));
+
+        $total = $response->getTotalCost();
+
+        $this->assertEqualsWithDelta(4.5, $total->getTotal(), 1e-9);
+        $this->assertEqualsWithDelta(3.0, $response->getCost()->getTotal(), 1e-9, 'getCost() stays the run\'s own cost');
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalCostWorksWhenOnlyANestedRunHasACost() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', null, null, null, [
+            new RunResult('a', 'm1', null, 1, [], 1, null, new CostResult(1.0, 0.5, 'm1')),
+        ]);
+
+        $this->assertEqualsWithDelta(1.5, $response->getTotalCost()->getTotal(), 1e-9);
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalCostIsNullWhenNoCostIsKnown() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', null, null, null, [
+            new RunResult('a', 'm1', null, 1, [], 1),
+        ]);
+
+        $this->assertNull($response->getTotalCost());
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalCostIsNullWhenCurrenciesDiffer() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', null, null, null, [
+            new RunResult('a', 'm1', null, 1, [], 1, null, new CostResult(1.0, 0.5, 'm1', 'EUR')),
+        ]);
+        $response->setCost(new CostResult(2.0, 1.0, 'm', 'USD'));
+
+        $this->assertNull($response->getTotalCost());
+        $this->assertNotNull($response->getNestedRuns()[0]->getCost(), 'each run keeps its own cost');
     }
 }

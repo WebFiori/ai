@@ -240,7 +240,8 @@ class AgentTool implements RunAwareToolInterface {
                 $child->getTrace()->getRequestCount(),
                 $child->getTrace()->getToolCalls(),
                 (int) ((microtime(true) - $start) * 1000),
-                $e->getMessage()
+                $e->getMessage(),
+                $child->getTrace()->getCost()
             ));
 
             throw $e;
@@ -253,7 +254,9 @@ class AgentTool implements RunAwareToolInterface {
             $response->getUsage(),
             $child->getTrace()->getRequestCount(),
             $child->getTrace()->getToolCalls(),
-            (int) ((microtime(true) - $start) * 1000)
+            (int) ((microtime(true) - $start) * 1000),
+            null,
+            $child->getTrace()->getCost() ?? $response->getCost()
         ));
 
         if ($this->memory !== null && $this->rememberStrategy !== null) {

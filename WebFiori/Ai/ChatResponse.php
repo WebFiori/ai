@@ -185,6 +185,28 @@ class ChatResponse {
     }
 
     /**
+     * Returns the total cost of the whole run: this response's own cost plus the
+     * cost of every nested agent run.
+     *
+     * {@see getCost()} covers only the requests of this run. Each nested run is
+     * priced by the provider that ran it.
+     *
+     * @return CostResult|null The total, or null when no cost is known, or when the
+     *         costs are in different currencies and cannot be added. The cost of
+     *         each nested run is still available from {@see getNestedRuns()}.
+     */
+    public function getTotalCost(): ?CostResult {
+        $costs = [$this->cost, ...array_map(fn (RunResult $run): ?CostResult => $run->getCost(), $this->nestedRuns)];
+        $currencies = array_unique(array_map(fn (CostResult $c): string => $c->getCurrency(), array_filter($costs)));
+
+        if (count($currencies) > 1) {
+            return null;
+        }
+
+        return CostResult::sum($costs);
+    }
+
+    /**
      * Returns the total usage of the whole run: this response's own requests plus
      * every nested agent run.
      *

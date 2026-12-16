@@ -2,6 +2,7 @@
 namespace WebFiori\Tests\Ai\Run;
 
 use PHPUnit\Framework\TestCase;
+use WebFiori\Ai\CostResult;
 use WebFiori\Ai\Run\RunTrace;
 use WebFiori\Ai\Usage;
 
@@ -9,6 +10,23 @@ use WebFiori\Ai\Usage;
  * RunTrace: what one run did (ADR-0064).
  */
 class RunTraceTest extends TestCase {
+    public function testCostIsNullWhenNoRequestHadACost(): void {
+        $trace = new RunTrace();
+        $this->assertNull($trace->getCost());
+
+        $trace->recordCost(null);
+        $this->assertNull($trace->getCost());
+    }
+
+    public function testCostIsTheSumOfTheRecordedRequestsAndSkipsUnknownOnes(): void {
+        $trace = new RunTrace();
+
+        $trace->recordCost(new CostResult(1.0, 0.5, 'm'));
+        $trace->recordCost(null);
+        $trace->recordCost(new CostResult(2.0, 1.0, 'm'));
+
+        $this->assertEquals(new CostResult(3.0, 1.5, 'm'), $trace->getCost());
+    }
     public function testCountsRequests(): void {
         $trace = new RunTrace();
 

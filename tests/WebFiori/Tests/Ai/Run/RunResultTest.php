@@ -2,6 +2,7 @@
 namespace WebFiori\Tests\Ai\Run;
 
 use PHPUnit\Framework\TestCase;
+use WebFiori\Ai\CostResult;
 use WebFiori\Ai\Run\RunResult;
 use WebFiori\Ai\Usage;
 
@@ -9,6 +10,20 @@ use WebFiori\Ai\Usage;
  * RunResult: the serializable outcome of a nested run (ADR-0064, section 6).
  */
 class RunResultTest extends TestCase {
+    public function testCostDefaultsToNullAndBadCostDataIsIgnored(): void {
+        $this->assertNull((new RunResult('a', 'm', null, 1, [], 1))->getCost());
+        $this->assertNull(RunResult::fromArray(['cost' => 'broken'])->getCost());
+        $this->assertNull(RunResult::fromArray([])->getCost());
+    }
+
+    public function testCostIsKeptWrittenAndRestored(): void {
+        $cost = new CostResult(0.5, 0.25, 'gpt-4o', 'EUR', 0.1, 0.05);
+        $result = new RunResult('a', 'm', null, 1, [], 1, null, $cost);
+
+        $this->assertSame($cost, $result->getCost());
+        $this->assertSame($cost->toArray(), $result->toArray()['cost']);
+        $this->assertEquals($cost, RunResult::fromArray($result->toArray())->getCost());
+    }
     public function testErrorDefaultsToNullAndIsKeptWhenGiven(): void {
         $ok = new RunResult('a', 'm', null, 1, [], 1);
         $failed = new RunResult('a', '', new Usage(5, 1), 2, [], 1, 'provider said no');
@@ -92,6 +107,7 @@ class RunResultTest extends TestCase {
             'tool_calls' => [['name' => 'lookup', 'ok' => true]],
             'duration_ms' => 250,
             'error' => null,
+            'cost' => null,
         ], $result->toArray());
     }
 

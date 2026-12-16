@@ -10,6 +10,7 @@
  */
 namespace WebFiori\Ai\Run;
 
+use WebFiori\Ai\CostResult;
 use WebFiori\Ai\Usage;
 
 /**
@@ -22,6 +23,12 @@ use WebFiori\Ai\Usage;
  * @author Ibrahim
  */
 class RunTrace {
+    /**
+     * Costs of the requests of the run, in request order.
+     *
+     * @var array<int, CostResult|null>
+     */
+    private array $costs = [];
     /**
      * Number of provider requests the run sent.
      *
@@ -40,6 +47,17 @@ class RunTrace {
      * @var array<int, Usage|null>
      */
     private array $usages = [];
+
+    /**
+     * Returns the cost of all the requests the run sent that had a known cost.
+     *
+     * Like {@see getUsage()}, this is available when the run ended with an error.
+     *
+     * @return CostResult|null The summed cost, or null when pricing is not configured.
+     */
+    public function getCost(): ?CostResult {
+        return CostResult::sum($this->costs);
+    }
 
     /**
      * Returns the number of provider requests the run sent.
@@ -70,6 +88,15 @@ class RunTrace {
      */
     public function getUsage(): ?Usage {
         return Usage::sum($this->usages);
+    }
+
+    /**
+     * Records the cost of a request.
+     *
+     * @param CostResult|null $cost The cost of one response, or null when it is not known.
+     */
+    public function recordCost(?CostResult $cost): void {
+        $this->costs[] = $cost;
     }
 
     /**
