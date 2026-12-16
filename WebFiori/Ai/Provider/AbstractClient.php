@@ -378,6 +378,7 @@ abstract class AbstractClient implements ProviderInterface {
             $httpResponse = $this->sendRequest($request);
             $this->handleErrorResponse($httpResponse);
             $response = $this->parseChatResponse($httpResponse);
+            $requestUsages = [$response->getUsage()];
 
             $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
 
@@ -467,6 +468,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $httpResponse = $this->sendRequest($request);
                     $this->handleErrorResponse($httpResponse);
                     $response = $this->parseChatResponse($httpResponse);
+                    $requestUsages[] = $response->getUsage();
                 }
 
                 // Final synthesis pass (ADR-0059): the loop exited while the
@@ -480,6 +482,19 @@ abstract class AbstractClient implements ProviderInterface {
                     && $response->hasToolCalls()
                 ) {
                     $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken);
+                    $requestUsages[] = $response->getUsage();
+                }
+
+                // The response describes the last request only. Report the
+                // usage of every request the tool loop sent (issue #216).
+                if (count($requestUsages) > 1) {
+                    $response = new ChatResponse(
+                        $response->getMessage(),
+                        $response->getModel(),
+                        $this->sumUsages($requestUsages),
+                        $response->getFinishReason(),
+                        $response->getRequestId()
+                    );
                 }
             }
 
@@ -1676,6 +1691,25 @@ abstract class AbstractClient implements ProviderInterface {
         $cancellationToken = $this->cancellationFrom($options);
         $iteration = 0;
 
+        // Usage of the tool-call turns that came before the response handed to
+        // the caller. The final response is added to it on completion, so the
+        // caller sees the usage of every request of the loop (issue #216).
+        $earlierUsages = [];
+        $onFinalComplete = $onComplete;
+        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete): void {
+            if ($response instanceof ChatResponse && count($earlierUsages) > 0) {
+                $response = new ChatResponse(
+                    $response->getMessage(),
+                    $response->getModel(),
+                    $this->sumUsages([...$earlierUsages, $response->getUsage()]),
+                    $response->getFinishReason(),
+                    $response->getRequestId()
+                );
+            }
+
+            $onFinalComplete($response);
+        };
+
         while (true) {
             $cancellationToken?->throwIfCancelled();
 
@@ -1728,6 +1762,7 @@ abstract class AbstractClient implements ProviderInterface {
             // the model answers in text; its tokens DO stream to the caller.
             if ($iteration >= $maxIterations) {
                 if ($options[ChatOption::FINAL_SYNTHESIS_ON_MAX_ITERATIONS] ?? false) {
+                    $earlierUsages[] = $turnResponse->getUsage();
                     $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $onToken, $onComplete, $onError);
 
                     return;
@@ -1741,6 +1776,7 @@ abstract class AbstractClient implements ProviderInterface {
             $cancellationToken?->throwIfCancelled();
 
             $iteration++;
+            $earlierUsages[] = $turnResponse->getUsage();
             $messages[] = $turnResponse->getMessage();
 
             $toolResults = $this->executeTools(
@@ -2560,6 +2596,36 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $messages;
+    }
+
+    /**
+     * Adds up the usage reported by each request of a tool loop.
+     *
+     * Requests that reported no usage are skipped.
+     *
+     * @param array<int, Usage|null> $usages The usage of each request.
+     *
+     * @return Usage|null The summed usage, or null if no request reported any.
+     */
+    private function sumUsages(array $usages): ?Usage {
+        $prompt = 0;
+        $completion = 0;
+        $cached = 0;
+        $cacheWrite = 0;
+        $reported = false;
+
+        foreach ($usages as $usage) {
+            if ($usage === null) {
+                continue;
+            }
+            $reported = true;
+            $prompt += $usage->getPromptTokens();
+            $completion += $usage->getCompletionTokens();
+            $cached += $usage->getCachedTokens();
+            $cacheWrite += $usage->getCacheWriteTokens();
+        }
+
+        return $reported ? new Usage($prompt, $completion, $cached, $cacheWrite) : null;
     }
 
     /**
