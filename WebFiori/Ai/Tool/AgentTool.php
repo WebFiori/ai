@@ -227,7 +227,24 @@ class AgentTool implements RunAwareToolInterface {
         }
 
         $start = microtime(true);
-        $response = $this->provider->chat($messages, $options);
+
+        try {
+            $response = $this->provider->chat($messages, $options);
+        } catch (\Throwable $e) {
+            // A failed run still cost what its requests cost. Report it so the
+            // total is not under-counted, then let the failure propagate.
+            $run->getStats()->addResult(new RunResult(
+                $this->name,
+                '',
+                $child->getTrace()->getUsage(),
+                $child->getTrace()->getRequestCount(),
+                $child->getTrace()->getToolCalls(),
+                (int) ((microtime(true) - $start) * 1000),
+                $e->getMessage()
+            ));
+
+            throw $e;
+        }
 
         // Report the nested run to the top-level run: what it cost and what it did.
         $run->getStats()->addResult(new RunResult(

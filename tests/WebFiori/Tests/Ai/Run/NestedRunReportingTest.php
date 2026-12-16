@@ -7,6 +7,7 @@ use WebFiori\Ai\ChatResponse;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpResponse;
 use WebFiori\Ai\Message;
+use WebFiori\Ai\Provider\Fallback\FallbackProvider;
 use WebFiori\Ai\Provider\OpenAI\OpenAIClient;
 use WebFiori\Ai\Provider\OpenAI\OpenAIClientConfig;
 use WebFiori\Ai\Run\RunContext;
@@ -24,6 +25,65 @@ use WebFiori\Tests\Ai\Tool\CapturingMockProvider;
  * each did (ADR-0064, issue #217).
  */
 class NestedRunReportingTest extends TestCase {
+    public function testAFailedAgentRunIsReportedWithTheUsageItAlreadySpent(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->toolCall('s1', 'lookup', 50, 5));
+        $sub->addResponse(new HttpResponse(500, [], json_encode(['error' => ['message' => 'upstream is down']])));
+        $agent = $this->agent('billing', $sub, [$this->okTool('lookup')]);
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 100, 10));
+        $parent->addResponse($this->text('I could not ask billing', 200, 20));
+
+        $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $this->assertSame('I could not ask billing', $response->getMessage()->getContent(), 'the parent run continues after the agent failed');
+        $toolResultSentBack = json_decode($parent->getRequests()[1]->getBody(), true)['messages'][2];
+        $this->assertSame('tool', $toolResultSentBack['role']);
+        $this->assertStringContainsString('upstream is down', $toolResultSentBack['content'], 'the failure must reach the parent model as a tool error');
+        $this->assertCount(1, $response->getNestedRuns());
+        $run = $response->getNestedRuns()[0];
+        $this->assertSame('billing', $run->getAgent());
+        $this->assertNotNull($run->getError());
+        $this->assertStringContainsString('upstream is down', $run->getError());
+        $this->assertSame('', $run->getModel(), 'no response, so no model');
+        $this->assertEquals(new Usage(50, 5), $run->getUsage(), 'the request that succeeded before the failure');
+        $this->assertSame(2, $run->getRequestCount(), 'the failed request was sent too');
+        $this->assertSame([['name' => 'lookup', 'ok' => true]], $run->getToolCalls());
+        $this->assertEquals(new Usage(350, 35), $response->getTotalUsage(), 'the failed run still counts');
+    }
+
+    public function testAFailureAfterSeveralRequestsCountsAllOfThem(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->toolCall('s1', 'lookup', 50, 5));
+        $sub->addResponse($this->toolCall('s2', 'lookup', 60, 6));
+        $sub->addResponse(new HttpResponse(500, [], json_encode(['error' => ['message' => 'late failure']])));
+        $agent = $this->agent('billing', $sub, [$this->okTool('lookup')]);
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 1, 1));
+        $parent->addResponse($this->text('final', 1, 1));
+
+        $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $run = $response->getNestedRuns()[0];
+        $this->assertEquals(new Usage(110, 11), $run->getUsage());
+        $this->assertSame(3, $run->getRequestCount());
+        $this->assertCount(2, $run->getToolCalls());
+    }
+
+    public function testAgentBehindAFallbackProviderIsTrackedLikeAnyOther(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->text('billing answer', 70, 7));
+        $agent = new AgentTool('billing', 'Billing', new FallbackProvider([$this->client($sub)]), 'You handle billing.');
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 100, 10));
+        $parent->addResponse($this->text('final', 200, 20));
+
+        $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$agent]));
+
+        $run = $response->getNestedRuns()[0];
+        $this->assertSame(1, $run->getRequestCount(), 'the wrapper must pass the run context on');
+        $this->assertEquals(new Usage(70, 7), $run->getUsage());
+    }
     public function testAnAgentBehindAProviderThatDoesNotRecordRunsReportsNoRequests(): void {
         $agent = new AgentTool('custom', 'Custom', new CapturingMockProvider('custom', 'x'), 'You are custom.');
         $parent = $this->http();
@@ -37,6 +97,18 @@ class NestedRunReportingTest extends TestCase {
         $this->assertSame([], $run->getToolCalls());
         $this->assertNull($run->getUsage());
         $this->assertEquals(new Usage(20, 2), $response->getTotalUsage(), 'a run without usage adds nothing');
+    }
+
+    public function testASuccessfulAgentRunHasNoError(): void {
+        $sub = $this->http();
+        $sub->addResponse($this->text('ok', 1, 1));
+        $parent = $this->http();
+        $parent->addResponse($this->toolCall('p1', 'billing', 1, 1));
+        $parent->addResponse($this->text('final', 1, 1));
+
+        $response = $this->client($parent)->chat([new Message('user', 'go')], $this->options([$this->agent('billing', $sub)]));
+
+        $this->assertNull($response->getNestedRuns()[0]->getError());
     }
 
     public function testEveryAgentCallGetsItsOwnResultInCallOrder(): void {
@@ -344,6 +416,22 @@ class NestedRunReportingTest extends TestCase {
 
         $this->assertSame(1, $run->getTrace()->getRequestCount());
         $this->assertSame([], $run->getTrace()->getToolCalls());
+    }
+
+    public function testTraceUsageCoversTheSynthesisRequestToo(): void {
+        $run = RunContext::root();
+        $http = $this->http();
+        $http->addResponse($this->toolCall('c1', 'plain', 1, 1));
+        $http->addResponse($this->toolCall('c2', 'plain', 2, 2));
+        $http->addResponse($this->text('synthesized', 3, 3));
+
+        $this->client($http)->chat([new Message('user', 'go')], $this->options([$this->okTool('plain')], [
+            ChatOption::RUN_CONTEXT => $run,
+            ChatOption::MAX_TOOL_ITERATIONS => 1,
+            ChatOption::FINAL_SYNTHESIS_ON_MAX_ITERATIONS => true,
+        ]));
+
+        $this->assertEquals(new Usage(6, 6), $run->getTrace()->getUsage());
     }
 
     // ---- helpers ------------------------------------------------------------------

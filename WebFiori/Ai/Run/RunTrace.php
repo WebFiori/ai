@@ -10,6 +10,8 @@
  */
 namespace WebFiori\Ai\Run;
 
+use WebFiori\Ai\Usage;
+
 /**
  * What one run did: the requests it sent and the tools it called.
  *
@@ -32,6 +34,12 @@ class RunTrace {
      * @var array<int, array{name: string, ok: bool}>
      */
     private array $toolCalls = [];
+    /**
+     * Usage reported by the requests of the run, in request order.
+     *
+     * @var array<int, Usage|null>
+     */
+    private array $usages = [];
 
     /**
      * Returns the number of provider requests the run sent.
@@ -52,6 +60,19 @@ class RunTrace {
     }
 
     /**
+     * Returns the usage of all the requests the run sent that reported usage.
+     *
+     * Only requests whose usage was recorded with {@see recordUsage()} are
+     * included, so this is what a run spent even when it ended with an error and
+     * no response exists.
+     *
+     * @return Usage|null The summed usage, or null when no request reported any.
+     */
+    public function getUsage(): ?Usage {
+        return Usage::sum($this->usages);
+    }
+
+    /**
      * Counts one more provider request.
      */
     public function recordRequest(): void {
@@ -66,5 +87,14 @@ class RunTrace {
      */
     public function recordToolCall(string $name, bool $ok): void {
         $this->toolCalls[] = ['name' => $name, 'ok' => $ok];
+    }
+
+    /**
+     * Records the usage a request reported.
+     *
+     * @param Usage|null $usage The usage of one response, or null when it reported none.
+     */
+    public function recordUsage(?Usage $usage): void {
+        $this->usages[] = $usage;
     }
 }

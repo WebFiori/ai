@@ -33,6 +33,12 @@ class RunResult {
      * @var int
      */
     private int $durationMs;
+    /**
+     * Message of the error that ended the run, or null when it finished normally.
+     *
+     * @var string|null
+     */
+    private ?string $error;
 
     /**
      * Model that answered.
@@ -71,6 +77,9 @@ class RunResult {
      * @param int $requestCount The number of provider requests sent.
      * @param array<int, array{name: string, ok: bool}> $toolCalls The tools called.
      * @param int $durationMs The run time in milliseconds.
+     * @param string|null $error The message of the error that ended the run, or
+     *        null when it finished normally. A failed run still reports the
+     *        usage of the requests it sent before failing.
      */
     public function __construct(
         string $agent,
@@ -78,7 +87,8 @@ class RunResult {
         ?Usage $usage,
         int $requestCount,
         array $toolCalls,
-        int $durationMs
+        int $durationMs,
+        ?string $error = null
     ) {
         $this->agent = $agent;
         $this->model = $model;
@@ -86,6 +96,7 @@ class RunResult {
         $this->requestCount = $requestCount;
         $this->toolCalls = $toolCalls;
         $this->durationMs = $durationMs;
+        $this->error = $error;
     }
 
     /**
@@ -111,7 +122,8 @@ class RunResult {
             isset($data['usage']) && is_array($data['usage']) ? Usage::fromArray($data['usage']) : null,
             (int) ($data['request_count'] ?? 0),
             $toolCalls,
-            (int) ($data['duration_ms'] ?? 0)
+            (int) ($data['duration_ms'] ?? 0),
+            isset($data['error']) ? (string) $data['error'] : null
         );
     }
 
@@ -131,6 +143,15 @@ class RunResult {
      */
     public function getDurationMs(): int {
         return $this->durationMs;
+    }
+
+    /**
+     * Returns the message of the error that ended the run.
+     *
+     * @return string|null The message, or null when the run finished normally.
+     */
+    public function getError(): ?string {
+        return $this->error;
     }
 
     /**
@@ -182,6 +203,7 @@ class RunResult {
             'request_count' => $this->requestCount,
             'tool_calls' => $this->toolCalls,
             'duration_ms' => $this->durationMs,
+            'error' => $this->error,
         ];
     }
 }

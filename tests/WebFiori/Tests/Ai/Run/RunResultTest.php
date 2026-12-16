@@ -9,6 +9,14 @@ use WebFiori\Ai\Usage;
  * RunResult: the serializable outcome of a nested run (ADR-0064, section 6).
  */
 class RunResultTest extends TestCase {
+    public function testErrorDefaultsToNullAndIsKeptWhenGiven(): void {
+        $ok = new RunResult('a', 'm', null, 1, [], 1);
+        $failed = new RunResult('a', '', new Usage(5, 1), 2, [], 1, 'provider said no');
+
+        $this->assertNull($ok->getError());
+        $this->assertSame('provider said no', $failed->getError());
+        $this->assertSame('provider said no', $failed->toArray()['error']);
+    }
     public function testFromArrayIgnoresUsageThatIsNotAnArray(): void {
         $restored = RunResult::fromArray(['usage' => 'broken']);
 
@@ -38,6 +46,12 @@ class RunResultTest extends TestCase {
         $this->assertNull($restored->getUsage());
     }
 
+    public function testFromArrayRestoresTheError(): void {
+        $restored = RunResult::fromArray((new RunResult('a', '', null, 2, [], 1, 'boom'))->toArray());
+
+        $this->assertSame('boom', $restored->getError());
+    }
+
     public function testFromArrayRestoresWhatToArrayWrote(): void {
         $original = new RunResult('billing', 'gpt-4o', new Usage(100, 20, 40, 10), 3, [['name' => 'lookup', 'ok' => true], ['name' => 'save', 'ok' => false]], 250);
 
@@ -45,6 +59,13 @@ class RunResultTest extends TestCase {
 
         $this->assertEquals($original, $restored);
         $this->assertSame($original->toArray(), $restored->toArray());
+    }
+
+    public function testFromArrayWithoutErrorLoadsAsNoError(): void {
+        $data = (new RunResult('a', 'm', null, 1, [], 1))->toArray();
+        unset($data['error']);
+
+        $this->assertNull(RunResult::fromArray($data)->getError());
     }
     public function testGettersReturnWhatWasGiven(): void {
         $usage = new Usage(100, 20);
@@ -70,6 +91,7 @@ class RunResultTest extends TestCase {
             'request_count' => 3,
             'tool_calls' => [['name' => 'lookup', 'ok' => true]],
             'duration_ms' => 250,
+            'error' => null,
         ], $result->toArray());
     }
 

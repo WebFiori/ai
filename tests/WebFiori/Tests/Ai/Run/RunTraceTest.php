@@ -3,6 +3,7 @@ namespace WebFiori\Tests\Ai\Run;
 
 use PHPUnit\Framework\TestCase;
 use WebFiori\Ai\Run\RunTrace;
+use WebFiori\Ai\Usage;
 
 /**
  * RunTrace: what one run did (ADR-0064).
@@ -36,5 +37,23 @@ class RunTraceTest extends TestCase {
 
         $this->assertSame(0, $trace->getRequestCount());
         $this->assertSame([], $trace->getToolCalls());
+    }
+
+    public function testUsageIsNullWhenNothingWasRecorded(): void {
+        $trace = new RunTrace();
+        $this->assertNull($trace->getUsage());
+
+        $trace->recordUsage(null);
+        $this->assertNull($trace->getUsage());
+    }
+
+    public function testUsageIsTheSumOfTheRecordedRequestsAndSkipsMissingOnes(): void {
+        $trace = new RunTrace();
+
+        $trace->recordUsage(new Usage(100, 10, 40, 5));
+        $trace->recordUsage(null);
+        $trace->recordUsage(new Usage(200, 20));
+
+        $this->assertEquals(new Usage(300, 30, 40, 5), $trace->getUsage());
     }
 }

@@ -384,6 +384,7 @@ abstract class AbstractClient implements ProviderInterface {
             $run->getTrace()->recordRequest();
             $this->handleErrorResponse($httpResponse);
             $response = $this->parseChatResponse($httpResponse);
+            $run->getTrace()->recordUsage($response->getUsage());
             $requestUsages = [$response->getUsage()];
 
             $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
@@ -475,6 +476,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $run->getTrace()->recordRequest();
                     $this->handleErrorResponse($httpResponse);
                     $response = $this->parseChatResponse($httpResponse);
+                    $run->getTrace()->recordUsage($response->getUsage());
                     $requestUsages[] = $response->getUsage();
                 }
 
@@ -2685,8 +2687,10 @@ abstract class AbstractClient implements ProviderInterface {
         $httpResponse = $this->sendRequest($request);
         $run->getTrace()->recordRequest();
         $this->handleErrorResponse($httpResponse);
+        $response = $this->parseChatResponse($httpResponse);
+        $run->getTrace()->recordUsage($response->getUsage());
 
-        return $this->parseChatResponse($httpResponse);
+        return $response;
     }
 
     /**
