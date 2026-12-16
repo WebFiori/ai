@@ -2,6 +2,10 @@
 
 This document describes the development workflow and conventions used in this repository.
 
+It adds the rules of this repository to the organization-wide guide in WebFiori/.github: [AI_ONBOARDING.md](https://github.com/WebFiori/.github/blob/main/AI_ONBOARDING.md), which describes how to take an issue from the issue list to a merged pull request (branching from `dev`, clarifying, ADRs, tests, coverage, commits, the pull request and its checklist). Follow both. Where this document is more specific, for example on examples or live tests, it applies.
+
+When you find a bug that the current issue is not about, open a separate issue for it as that guide describes (step 9), instead of fixing it on the same branch.
+
 ## Workflow
 
 Every feature follows this pattern:
