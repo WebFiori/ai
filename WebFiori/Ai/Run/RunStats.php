@@ -27,6 +27,12 @@ class RunStats {
      */
     private int $agentCalls = 0;
     /**
+     * Number of runs started so far per agent name.
+     *
+     * @var array<string, int>
+     */
+    private array $callsByAgent = [];
+    /**
      * Maximum number of agent runs allowed in the tree, or null for no limit.
      *
      * @var int|null
@@ -68,12 +74,57 @@ class RunStats {
     }
 
     /**
+     * Returns the limit that a new nested run would exceed, if any.
+     *
+     * Checks the depth limit, then the limit of agent runs in the tree, then the
+     * limit of runs of the given agent. A run that is not an agent (no agent
+     * name) is checked against the depth limit only.
+     *
+     * @param int $depth The depth the new run would have.
+     * @param string|null $agent The agent name of the new run, or null.
+     * @param int|null $maxCallsOfAgent The maximum number of runs of that agent in
+     *        the tree, or null for no limit.
+     *
+     * @return RunLimit|null The limit that would be exceeded, or null when the run may start.
+     */
+    public function findExceededLimit(int $depth, ?string $agent = null, ?int $maxCallsOfAgent = null): ?RunLimit {
+        if ($this->maxDepth !== null && $depth > $this->maxDepth) {
+            return new RunLimit(RunLimit::DEPTH, $this->maxDepth);
+        }
+
+        if ($agent === null) {
+            return null;
+        }
+
+        if ($this->maxAgentCalls !== null && $this->agentCalls >= $this->maxAgentCalls) {
+            return new RunLimit(RunLimit::CALLS, $this->maxAgentCalls);
+        }
+
+        if ($maxCallsOfAgent !== null && $this->getAgentCallsOf($agent) >= $maxCallsOfAgent) {
+            return new RunLimit(RunLimit::AGENT_CALLS, $maxCallsOfAgent);
+        }
+
+        return null;
+    }
+
+    /**
      * Returns the number of agent runs started so far in the tree.
      *
      * @return int The count.
      */
     public function getAgentCalls(): int {
         return $this->agentCalls;
+    }
+
+    /**
+     * Returns the number of runs of one agent started so far in the tree.
+     *
+     * @param string $agent The agent name.
+     *
+     * @return int The count.
+     */
+    public function getAgentCallsOf(string $agent): int {
+        return $this->callsByAgent[$agent] ?? 0;
     }
 
     /**
@@ -106,9 +157,13 @@ class RunStats {
     /**
      * Counts one more agent run in the tree.
      *
+     * @param string $agent The name of the agent that runs.
+     *
      * @return int The number of agent runs including this one.
      */
-    public function recordAgentCall(): int {
+    public function recordAgentCall(string $agent): int {
+        $this->callsByAgent[$agent] = $this->getAgentCallsOf($agent) + 1;
+
         return ++$this->agentCalls;
     }
 }

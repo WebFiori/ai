@@ -64,6 +64,13 @@ class AgentTool implements RunAwareToolInterface {
     private string $description;
 
     /**
+     * Maximum number of runs of this agent in one request, or null for no limit.
+     *
+     * @var int|null
+     */
+    private ?int $maxCallsPerRun;
+
+    /**
      * The agent's long-term memory for recall and remember operations.
      *
      * @var AgentMemory|null
@@ -133,6 +140,11 @@ class AgentTool implements RunAwareToolInterface {
      * @param array<string, mixed> $options Extra options for the agent's chat() call.
      * @param AgentMemory|null $memory Optional long-term memory for recall/remember.
      * @param RememberStrategyInterface|null $rememberStrategy Optional strategy for extracting facts to remember.
+     * @param int|null $maxCallsPerRun The maximum number of times this agent may run
+     *        in one request, across all nesting levels, or null for no limit. It is
+     *        checked in addition to {@see ChatOption::MAX_AGENT_CALLS}.
+     *
+     * @throws \InvalidArgumentException If $maxCallsPerRun is negative.
      */
     public function __construct(
         string $name,
@@ -143,7 +155,12 @@ class AgentTool implements RunAwareToolInterface {
         array $options = [],
         ?AgentMemory $memory = null,
         ?RememberStrategyInterface $rememberStrategy = null,
+        ?int $maxCallsPerRun = null,
     ) {
+        if ($maxCallsPerRun !== null && $maxCallsPerRun < 0) {
+            throw new \InvalidArgumentException('maxCallsPerRun must not be negative.');
+        }
+
         $this->name = $name;
         $this->description = $description;
         $this->provider = $provider;
@@ -153,6 +170,7 @@ class AgentTool implements RunAwareToolInterface {
         $this->conversationContext = [];
         $this->memory = $memory;
         $this->rememberStrategy = $rememberStrategy;
+        $this->maxCallsPerRun = $maxCallsPerRun;
     }
 
     /**
@@ -199,6 +217,21 @@ class AgentTool implements RunAwareToolInterface {
             if ($decision->isBlocked() && !$decision->isShadow()) {
                 return $decision->getRedirect();
             }
+        }
+
+        // A limit of the run tree stops the agent before it starts. The model gets
+        // an error result so it can answer with what it has.
+        $limit = $run->getStats()->findExceededLimit($run->getDepth() + 1, $this->name, $this->maxCallsPerRun);
+
+        if ($limit !== null) {
+            $run->emit(Status::AGENT_LIMIT_REACHED, [
+                'agent' => $this->name,
+                'tool_call_id' => $run->getToolCallId(),
+                'limit' => $limit->getLimit(),
+                'max' => $limit->getMax(),
+            ]);
+
+            return ToolResponse::error($limit->message($this->name));
         }
 
         $result = null;
@@ -296,6 +329,15 @@ class AgentTool implements RunAwareToolInterface {
             ],
             'required' => ['task'],
         ];
+    }
+
+    /**
+     * Returns the maximum number of times this agent may run in one request.
+     *
+     * @return int|null The limit, or null when there is none.
+     */
+    public function getMaxCallsPerRun(): ?int {
+        return $this->maxCallsPerRun;
     }
 
     /**

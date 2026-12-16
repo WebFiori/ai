@@ -24,6 +24,9 @@ final class Status {
     // and, on failure, `error`.
     public const AGENT_COMPLETED = 'agent_completed';
     public const AGENT_FAILED = 'agent_failed';
+    // An agent was not run because a limit of the run tree was reached. Carries
+    // `agent`, `tool_call_id`, `limit` (a RunLimit constant) and `max`.
+    public const AGENT_LIMIT_REACHED = 'agent_limit_reached';
     public const AGENT_STARTED = 'agent_started';
     // Domain boundaries
     public const BOUNDARY_ALLOWED = 'boundary_allowed';

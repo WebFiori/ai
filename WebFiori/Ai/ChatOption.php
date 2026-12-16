@@ -99,6 +99,26 @@ final class ChatOption {
     public const JSON_SCHEMA = 'json_schema';
 
     /**
+     * The maximum number of agent runs in one request, across all nesting levels.
+     *
+     * Read only by the top-level run. When it is reached, an AgentTool does not
+     * run its agent and returns an error result to the model instead, so the model
+     * can answer with what it has. Off (null) by default. See ADR-0064.
+     */
+    public const MAX_AGENT_CALLS = 'max_agent_calls';
+
+    /**
+     * The maximum nesting depth of runs in one request.
+     *
+     * 1 allows agents called by the top-level run but no agent inside an agent;
+     * 0 allows no nested run. Read only by the top-level run. An AgentTool that
+     * would go deeper returns an error result to the model. A nested chat() that
+     * a tool handler starts with a child context deeper than the limit throws a
+     * RunLimitException. Off (null) by default. See ADR-0064.
+     */
+    public const MAX_AGENT_DEPTH = 'max_agent_depth';
+
+    /**
      * Maximum number of tokens to generate in the response.
      */
     public const MAX_TOKENS = 'max_tokens';

@@ -135,7 +135,7 @@ final class RunContext {
      */
     public function child(?string $agent = null): self {
         if ($agent !== null) {
-            $this->stats->recordAgentCall();
+            $this->stats->recordAgentCall($agent);
         }
 
         return new self(

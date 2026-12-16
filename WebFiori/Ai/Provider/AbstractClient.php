@@ -58,6 +58,7 @@ use WebFiori\Ai\RetryConfig;
 use WebFiori\Ai\Role;
 use WebFiori\Ai\Run\RunContext;
 use WebFiori\Ai\Run\RunResult;
+use WebFiori\Ai\Run\RunStats;
 use WebFiori\Ai\Status;
 use WebFiori\Ai\StatusEmitterInterface;
 use WebFiori\Ai\Temperature\ChatContext;
@@ -1522,6 +1523,10 @@ abstract class AbstractClient implements ProviderInterface {
         $startTime = microtime(true);
         $tokenCount = 0;
 
+        // Resolve the run once, so its limits are checked before anything is sent
+        // and the streaming tool loop uses the same run.
+        $options[ChatOption::RUN_CONTEXT] = $this->resolveRunContext($options);
+
         // Apply context window strategy if set
         $messages = $this->applyContextStrategy($messages, $tools);
 
@@ -2619,6 +2624,30 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Reads a run limit option.
+     *
+     * @param array<string, mixed> $options The chat options.
+     * @param string $name The option name.
+     *
+     * @return int|null The limit, or null when the option is not set.
+     *
+     * @throws InvalidConfigException If the value is not a non-negative integer.
+     */
+    private function limitOption(array $options, string $name): ?int {
+        $value = $options[$name] ?? null;
+
+        if ($value === null) {
+            return null;
+        }
+
+        if (!is_int($value) || $value < 0) {
+            throw new InvalidConfigException("ChatOption '$name' must be a non-negative integer or null.", $name);
+        }
+
+        return $value;
+    }
+
+    /**
      * Returns the nested run results a response of the given run should carry.
      *
      * Only the top-level run reports them. A nested run leaves its results with
@@ -2670,21 +2699,43 @@ abstract class AbstractClient implements ProviderInterface {
      * Returns the context of the run that is starting.
      *
      * A context passed in {@see ChatOption::RUN_CONTEXT} belongs to a nested run
-     * started by a tool and is used as is. Otherwise this is a top-level run and a
-     * new root context is created with the run's cancellation token.
+     * started by a tool and is used as is, after its depth is checked against the
+     * limit of its tree. Otherwise this is a top-level run and a new root context
+     * is created with the run's cancellation token and the limits from
+     * {@see ChatOption::MAX_AGENT_DEPTH} and {@see ChatOption::MAX_AGENT_CALLS}.
      *
      * @param array<string, mixed> $options The chat options.
      *
      * @return RunContext The context of this run.
+     *
+     * @throws \WebFiori\Ai\Exception\RunLimitException If the given context is deeper than its tree allows.
+     * @throws InvalidConfigException If a limit option is not a non-negative integer.
      */
     private function resolveRunContext(array $options): RunContext {
         $context = $options[ChatOption::RUN_CONTEXT] ?? null;
 
         if ($context instanceof RunContext) {
+            // The limits of the tree were fixed by its top-level run. A nested run
+            // started with a context that is already too deep does not start.
+            $limit = $context->getDepth() > 0
+                ? $context->getStats()->findExceededLimit($context->getDepth())
+                : null;
+
+            if ($limit !== null) {
+                throw $limit->toException($context->getAgent());
+            }
+
             return $context;
         }
 
-        return RunContext::root($this->cancellationFrom($options), null, $this->statusEmitter);
+        return RunContext::root(
+            $this->cancellationFrom($options),
+            new RunStats(
+                $this->limitOption($options, ChatOption::MAX_AGENT_DEPTH),
+                $this->limitOption($options, ChatOption::MAX_AGENT_CALLS)
+            ),
+            $this->statusEmitter
+        );
     }
 
     /**
