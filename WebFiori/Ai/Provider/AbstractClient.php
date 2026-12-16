@@ -1696,7 +1696,8 @@ abstract class AbstractClient implements ProviderInterface {
         // caller sees the usage of every request of the loop (issue #216).
         $earlierUsages = [];
         $onFinalComplete = $onComplete;
-        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete): void {
+        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete): void
+        {
             if ($response instanceof ChatResponse && count($earlierUsages) > 0) {
                 $response = new ChatResponse(
                     $response->getMessage(),
@@ -2557,6 +2558,36 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Adds up the usage reported by each request of a tool loop.
+     *
+     * Requests that reported no usage are skipped.
+     *
+     * @param array<int, Usage|null> $usages The usage of each request.
+     *
+     * @return Usage|null The summed usage, or null if no request reported any.
+     */
+    private function sumUsages(array $usages): ?Usage {
+        $prompt = 0;
+        $completion = 0;
+        $cached = 0;
+        $cacheWrite = 0;
+        $reported = false;
+
+        foreach ($usages as $usage) {
+            if ($usage === null) {
+                continue;
+            }
+            $reported = true;
+            $prompt += $usage->getPromptTokens();
+            $completion += $usage->getCompletionTokens();
+            $cached += $usage->getCachedTokens();
+            $cacheWrite += $usage->getCacheWriteTokens();
+        }
+
+        return $reported ? new Usage($prompt, $completion, $cached, $cacheWrite) : null;
+    }
+
+    /**
      * Builds the options array for the final synthesis request (ADR-0059).
      *
      * Removes tools and disables auto-execution so the model must answer in
@@ -2596,36 +2627,6 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $messages;
-    }
-
-    /**
-     * Adds up the usage reported by each request of a tool loop.
-     *
-     * Requests that reported no usage are skipped.
-     *
-     * @param array<int, Usage|null> $usages The usage of each request.
-     *
-     * @return Usage|null The summed usage, or null if no request reported any.
-     */
-    private function sumUsages(array $usages): ?Usage {
-        $prompt = 0;
-        $completion = 0;
-        $cached = 0;
-        $cacheWrite = 0;
-        $reported = false;
-
-        foreach ($usages as $usage) {
-            if ($usage === null) {
-                continue;
-            }
-            $reported = true;
-            $prompt += $usage->getPromptTokens();
-            $completion += $usage->getCompletionTokens();
-            $cached += $usage->getCachedTokens();
-            $cacheWrite += $usage->getCacheWriteTokens();
-        }
-
-        return $reported ? new Usage($prompt, $completion, $cached, $cacheWrite) : null;
     }
 
     /**

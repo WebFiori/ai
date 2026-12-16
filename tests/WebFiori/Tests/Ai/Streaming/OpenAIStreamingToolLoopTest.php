@@ -77,9 +77,11 @@ class OpenAIStreamingToolLoopTest extends TestCase {
         $completed = null;
         $provider->streamChat(
             [new Message('user', 'weather in Paris?')],
-            function (string $token): void {
+            function (string $token): void
+            {
             },
-            function ($response) use (&$completed): void {
+            function ($response) use (&$completed): void
+            {
                 $completed = $response;
             },
             null,
