@@ -268,6 +268,7 @@ abstract class AbstractClient implements ProviderInterface {
         $tools = $options[ChatOption::TOOLS] ?? [];
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
         $run = $this->resolveRunContext($options);
+        $endedByTool = null;
 
         // Resolve mid-loop (between-tool-iterations) truncation configuration
         // up front so misconfiguration fails fast, before any HTTP call.
@@ -424,6 +425,17 @@ abstract class AbstractClient implements ProviderInterface {
                         );
                     }
 
+                    // Every tool of this iteration produced the final answer, so
+                    // asking the model again would only make it repeat it.
+                    $finalResponse = $this->finalToolResponse($toolResults, $response->getModel());
+
+                    if ($finalResponse !== null) {
+                        $response = $finalResponse;
+                        $endedByTool = implode(',', array_column($toolResults, 'name'));
+
+                        break;
+                    }
+
                     // Re-apply the context window strategy *between* iterations
                     // when opted in, keeping the accumulating conversation within
                     // budget. Pairing-safe truncation removes whole tool-call
@@ -495,9 +507,10 @@ abstract class AbstractClient implements ProviderInterface {
                     $requestUsages[] = $response->getUsage();
                 }
 
-                // The response describes the last request only. Report the
-                // usage of every request the tool loop sent (issue #216).
-                if (count($requestUsages) > 1) {
+                // The response describes the last request only, or no request when
+                // a tool ended the loop. Report the usage of every request the tool
+                // loop sent (issue #216).
+                if (count($requestUsages) > 1 || $endedByTool !== null) {
                     $response = new ChatResponse(
                         $response->getMessage(),
                         $response->getModel(),
@@ -606,7 +619,7 @@ abstract class AbstractClient implements ProviderInterface {
                 'total_tokens' => $response->getUsage()?->getTotalTokens(),
                 'cost' => $response->getCost()?->getTotal(),
                 'currency' => $response->getCost()?->getCurrency(),
-            ]);
+            ] + ($endedByTool !== null ? ['ended_by_tool' => $endedByTool] : []));
 
             // Extract and store facts from the response
             if ($this->memory !== null && $this->rememberStrategy !== null) {
@@ -1816,6 +1829,17 @@ abstract class AbstractClient implements ProviderInterface {
                     new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
                 );
             }
+
+            // Every tool of this turn produced the final answer: stream it as one
+            // chunk and end without another request.
+            $finalResponse = $this->finalToolResponse($toolResults, $turnResponse->getModel());
+
+            if ($finalResponse !== null) {
+                $onToken($finalResponse->getMessage()->getContent());
+                $onComplete($finalResponse);
+
+                return;
+            }
         }
     }
 
@@ -2152,6 +2176,8 @@ abstract class AbstractClient implements ProviderInterface {
                 'parts' => $parts,
                 'duration_ms' => $duration,
                 'ok' => $ok,
+                // An error result is never final, so a failed tool cannot end the loop.
+                'final' => $output instanceof ToolResponse && $output->isFinal(),
             ];
         }
 
@@ -2621,6 +2647,33 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $messages;
+    }
+
+    /**
+     * Returns the response that ends a tool loop, when every tool result of an
+     * iteration is final.
+     *
+     * @param array<string, array{name: string, output: string, final: bool}> $toolResults
+     *        The results of one iteration, from {@see executeTools()}. The loop only
+     *        executes tools when the model asked for at least one, so it is never empty.
+     * @param string $model The model of the response that asked for the tools.
+     *
+     * @return ChatResponse|null The response, with the final texts joined by a blank
+     *         line, or null when at least one result is not final.
+     */
+    private function finalToolResponse(array $toolResults, string $model): ?ChatResponse {
+        foreach ($toolResults as $result) {
+            if (!$result['final']) {
+                return null;
+            }
+        }
+
+        return new ChatResponse(
+            new Message(Role::ASSISTANT, implode("\n\n", array_column($toolResults, 'output'))),
+            $model,
+            null,
+            ChatResponse::FINISH_TOOL_FINAL
+        );
     }
 
     /**

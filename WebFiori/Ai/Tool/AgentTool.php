@@ -64,6 +64,13 @@ class AgentTool implements RunAwareToolInterface {
     private string $description;
 
     /**
+     * Whether the sub-agent's answer is the final answer of the calling run.
+     *
+     * @var bool
+     */
+    private bool $finalAnswer;
+
+    /**
      * Maximum number of runs of this agent in one request, or null for no limit.
      *
      * @var int|null
@@ -144,6 +151,11 @@ class AgentTool implements RunAwareToolInterface {
      *        in one request, across all nesting levels, or null for no limit. It is
      *        checked in addition to {@see ChatOption::MAX_AGENT_CALLS}.
      *
+     * @param bool $finalAnswer Whether the sub-agent's answer is returned to the
+     *        caller as is. When true, the result is a {@see ToolResponse::final()},
+     *        so the calling run ends with it instead of sending it back to its model
+     *        to be rewritten. Only successful answers are final.
+     *
      * @throws \InvalidArgumentException If $maxCallsPerRun is negative.
      */
     public function __construct(
@@ -156,6 +168,7 @@ class AgentTool implements RunAwareToolInterface {
         ?AgentMemory $memory = null,
         ?RememberStrategyInterface $rememberStrategy = null,
         ?int $maxCallsPerRun = null,
+        bool $finalAnswer = false,
     ) {
         if ($maxCallsPerRun !== null && $maxCallsPerRun < 0) {
             throw new \InvalidArgumentException('maxCallsPerRun must not be negative.');
@@ -171,6 +184,7 @@ class AgentTool implements RunAwareToolInterface {
         $this->memory = $memory;
         $this->rememberStrategy = $rememberStrategy;
         $this->maxCallsPerRun = $maxCallsPerRun;
+        $this->finalAnswer = $finalAnswer;
     }
 
     /**
@@ -365,6 +379,15 @@ class AgentTool implements RunAwareToolInterface {
      */
     public function getRememberStrategy(): ?RememberStrategyInterface {
         return $this->rememberStrategy;
+    }
+
+    /**
+     * Returns whether the sub-agent's answer is the final answer of the calling run.
+     *
+     * @return bool True when the agent returns {@see ToolResponse::final()} results.
+     */
+    public function isFinalAnswer(): bool {
+        return $this->finalAnswer;
     }
 
     /**
@@ -626,6 +649,8 @@ class AgentTool implements RunAwareToolInterface {
             }
         }
 
-        return $response->getMessage()->getContent();
+        $content = $response->getMessage()->getContent();
+
+        return $this->finalAnswer ? ToolResponse::final($content) : $content;
     }
 }

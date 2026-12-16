@@ -22,6 +22,14 @@ use WebFiori\Ai\Run\RunResult;
  */
 class ChatResponse {
     /**
+     * Finish reason of a response whose text is the final result of a tool.
+     *
+     * The tool loop ended because every tool call of an iteration returned a final
+     * result ({@see \WebFiori\Ai\Tool\ToolResponse::final()}), so no further
+     * request was sent to the model.
+     */
+    public const FINISH_TOOL_FINAL = 'tool_final';
+    /**
      * The cost of this request, if pricing is configured.
      *
      * @var CostResult|null
