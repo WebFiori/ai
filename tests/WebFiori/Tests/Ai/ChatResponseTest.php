@@ -15,6 +15,7 @@ use WebFiori\Ai\ChatResponse;
 use WebFiori\Ai\Message;
 use WebFiori\Ai\Tool\ToolCall;
 use WebFiori\Ai\Usage;
+use WebFiori\Ai\Run\RunResult;
 
 /**
  * Unit tests for the ChatResponse class.
@@ -69,5 +70,100 @@ class ChatResponseTest extends TestCase {
         $this->assertEquals(150, $usage->getPromptTokens());
         $this->assertEquals(89, $usage->getCompletionTokens());
         $this->assertEquals(239, $usage->getTotalTokens());
+    }
+
+    /**
+     * @test
+     */
+    public function testNestedRunsDefaultToNone() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', new Usage(10, 5));
+
+        $this->assertSame([], $response->getNestedRuns());
+        $this->assertEquals(new Usage(10, 5), $response->getTotalUsage());
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalUsageAddsOwnUsageAndEveryNestedRun() {
+        $runs = [
+            new RunResult('a', 'm1', new Usage(100, 10, 40, 5), 2, [], 1),
+            new RunResult('b', 'm2', new Usage(200, 20), 1, [], 1),
+        ];
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', new Usage(1000, 100), 'stop', 'req', $runs);
+
+        $total = $response->getTotalUsage();
+
+        $this->assertSame($runs, $response->getNestedRuns());
+        $this->assertSame(1300, $total->getPromptTokens());
+        $this->assertSame(130, $total->getCompletionTokens());
+        $this->assertSame(40, $total->getCachedTokens());
+        $this->assertSame(5, $total->getCacheWriteTokens());
+        $this->assertEquals(new Usage(1000, 100), $response->getUsage(), 'getUsage() stays the run\'s own usage');
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalUsageWorksWhenOnlyTheNestedRunsReportedUsage() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', null, null, null, [
+            new RunResult('a', 'm1', new Usage(100, 10), 1, [], 1),
+            new RunResult('b', 'm2', null, 1, [], 1),
+        ]);
+
+        $this->assertEquals(new Usage(100, 10), $response->getTotalUsage());
+    }
+
+    /**
+     * @test
+     */
+    public function testTotalUsageIsNullWhenNothingReportedUsage() {
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', null, null, null, [
+            new RunResult('a', 'm1', null, 1, [], 1),
+        ]);
+
+        $this->assertNull($response->getTotalUsage());
+    }
+
+    /**
+     * @test
+     */
+    public function testNestedRunsSurviveToArrayAndFromArray() {
+        $runs = [
+            new RunResult('a', 'm1', new Usage(100, 10, 40, 5), 2, [['name' => 'lookup', 'ok' => true]], 12),
+            new RunResult('b', 'm2', null, 1, [['name' => 'save', 'ok' => false]], 7),
+        ];
+        $response = new ChatResponse(new Message('assistant', 'hi'), 'm', new Usage(1000, 100), 'stop', 'req', $runs);
+
+        $data = $response->toArray();
+        $restored = ChatResponse::fromArray(json_decode(json_encode($data), true));
+
+        $this->assertCount(2, $data['nested_runs']);
+        $this->assertSame('a', $data['nested_runs'][0]['agent']);
+        $this->assertEquals($runs, $restored->getNestedRuns());
+        $this->assertEquals($response->getTotalUsage(), $restored->getTotalUsage());
+    }
+
+    /**
+     * @test
+     */
+    public function testFromArrayWithoutNestedRunsKeyLoadsAsNone() {
+        $data = (new ChatResponse(new Message('assistant', 'hi'), 'm'))->toArray();
+        unset($data['nested_runs']);
+
+        $this->assertSame([], ChatResponse::fromArray($data)->getNestedRuns());
+    }
+
+    /**
+     * @test
+     */
+    public function testFromArrayIgnoresNestedRunEntriesThatAreNotArrays() {
+        $data = (new ChatResponse(new Message('assistant', 'hi'), 'm'))->toArray();
+        $data['nested_runs'] = ['junk', ['agent' => 'a']];
+
+        $restored = ChatResponse::fromArray($data);
+
+        $this->assertCount(1, $restored->getNestedRuns());
+        $this->assertSame('a', $restored->getNestedRuns()[0]->getAgent());
     }
 }

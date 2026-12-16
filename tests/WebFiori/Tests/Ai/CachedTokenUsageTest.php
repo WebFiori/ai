@@ -268,4 +268,30 @@ class CachedTokenUsageTest extends TestCase {
 
         return $method->invoke($client, 'm', $usage);
     }
+
+    public function testSumAddsEveryCountOfEveryRequest(): void {
+        $sum = Usage::sum([new Usage(1000, 10, 400, 100), new Usage(2000, 20, 500, 50), new Usage(3000, 30)]);
+
+        $this->assertSame(6000, $sum->getPromptTokens());
+        $this->assertSame(60, $sum->getCompletionTokens());
+        $this->assertSame(900, $sum->getCachedTokens());
+        $this->assertSame(150, $sum->getCacheWriteTokens());
+        $this->assertSame(6060, $sum->getTotalTokens());
+    }
+
+    public function testSumSkipsRequestsThatReportedNoUsage(): void {
+        $sum = Usage::sum([null, new Usage(10, 1), null, new Usage(20, 2)]);
+
+        $this->assertSame(30, $sum->getPromptTokens());
+        $this->assertSame(3, $sum->getCompletionTokens());
+    }
+
+    public function testSumIsNullWhenNoRequestReportedUsage(): void {
+        $this->assertNull(Usage::sum([]));
+        $this->assertNull(Usage::sum([null, null]));
+    }
+
+    public function testSumOfOneRequestEqualsThatRequest(): void {
+        $this->assertEquals(new Usage(7, 3, 2, 1), Usage::sum([new Usage(7, 3, 2, 1)]));
+    }
 }

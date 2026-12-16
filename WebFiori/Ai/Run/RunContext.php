@@ -80,6 +80,13 @@ final class RunContext {
     private ?string $toolCallId;
 
     /**
+     * What this run did: requests sent and tools called.
+     *
+     * @var RunTrace
+     */
+    private RunTrace $trace;
+
+    /**
      * Use {@see root()} or {@see child()} to create a context.
      */
     private function __construct(
@@ -90,7 +97,8 @@ final class RunContext {
         ?string $parentToolCallId,
         ?string $toolCallId,
         ?CancellationToken $cancellationToken,
-        RunStats $stats
+        RunStats $stats,
+        RunTrace $trace
     ) {
         $this->runId = $runId;
         $this->depth = $depth;
@@ -100,6 +108,7 @@ final class RunContext {
         $this->toolCallId = $toolCallId;
         $this->cancellationToken = $cancellationToken;
         $this->stats = $stats;
+        $this->trace = $trace;
     }
 
     /**
@@ -127,7 +136,8 @@ final class RunContext {
             $this->toolCallId,
             null,
             $this->cancellationToken,
-            $this->stats
+            $this->stats,
+            new RunTrace()
         );
     }
 
@@ -204,6 +214,18 @@ final class RunContext {
     }
 
     /**
+     * Returns what this run did: the requests it sent and the tools it called.
+     *
+     * Every run has its own trace. Copies made with {@see withToolCall()} share it,
+     * because they are the same run.
+     *
+     * @return RunTrace The trace of this run.
+     */
+    public function getTrace(): RunTrace {
+        return $this->trace;
+    }
+
+    /**
      * Creates the context of a top-level run.
      *
      * @param CancellationToken|null $cancellationToken The token of the run tree.
@@ -212,7 +234,7 @@ final class RunContext {
      * @return self The context, at depth 0.
      */
     public static function root(?CancellationToken $cancellationToken = null, ?RunStats $stats = null): self {
-        return new self(self::newRunId(), 0, null, null, null, null, $cancellationToken, $stats ?? new RunStats());
+        return new self(self::newRunId(), 0, null, null, null, null, $cancellationToken, $stats ?? new RunStats(), new RunTrace());
     }
 
     /**
@@ -234,7 +256,8 @@ final class RunContext {
             $this->parentToolCallId,
             $toolCallId,
             $this->cancellationToken,
-            $this->stats
+            $this->stats,
+            $this->trace
         );
     }
 

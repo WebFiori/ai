@@ -16,6 +16,7 @@ use WebFiori\Ai\Message;
 use WebFiori\Ai\Provider\ProviderInterface;
 use WebFiori\Ai\Role;
 use WebFiori\Ai\Run\RunContext;
+use WebFiori\Ai\Run\RunResult;
 use WebFiori\Ai\Status;
 
 /**
@@ -217,14 +218,26 @@ class AgentTool implements RunAwareToolInterface {
 
         // The nested run is a child of the calling run: one level deeper, counted
         // as an agent call, and sharing its limits and results.
-        $options[ChatOption::RUN_CONTEXT] = $run->child($this->name);
+        $child = $run->child($this->name);
+        $options[ChatOption::RUN_CONTEXT] = $child;
 
         if (!empty($profileTools)) {
             $options[ChatOption::TOOLS] = $profileTools;
             $options[ChatOption::AUTO_EXECUTE_TOOLS] = true;
         }
 
+        $start = microtime(true);
         $response = $this->provider->chat($messages, $options);
+
+        // Report the nested run to the top-level run: what it cost and what it did.
+        $run->getStats()->addResult(new RunResult(
+            $this->name,
+            $response->getModel(),
+            $response->getUsage(),
+            $child->getTrace()->getRequestCount(),
+            $child->getTrace()->getToolCalls(),
+            (int) ((microtime(true) - $start) * 1000)
+        ));
 
         if ($this->memory !== null && $this->rememberStrategy !== null) {
             $facts = $this->rememberStrategy->extract($this->conversationContext, $response->getMessage()->getContent());

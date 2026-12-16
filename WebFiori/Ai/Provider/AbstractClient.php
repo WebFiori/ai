@@ -57,6 +57,7 @@ use WebFiori\Ai\Redaction\RedactionService;
 use WebFiori\Ai\RetryConfig;
 use WebFiori\Ai\Role;
 use WebFiori\Ai\Run\RunContext;
+use WebFiori\Ai\Run\RunResult;
 use WebFiori\Ai\Status;
 use WebFiori\Ai\StatusEmitterInterface;
 use WebFiori\Ai\Temperature\ChatContext;
@@ -369,6 +370,8 @@ abstract class AbstractClient implements ProviderInterface {
             ['endpoint' => 'chat', 'method' => 'POST']
         ));
 
+        $run = $this->resolveRunContext($options);
+
         try {
             $this->statusEmitter->emit(Status::SENDING_REQUEST, [
                 'model' => $model,
@@ -378,6 +381,7 @@ abstract class AbstractClient implements ProviderInterface {
             $request = $this->buildChatRequest($messages, $options);
             $request = $request->withCancellationToken($this->cancellationFrom($options));
             $httpResponse = $this->sendRequest($request);
+            $run->getTrace()->recordRequest();
             $this->handleErrorResponse($httpResponse);
             $response = $this->parseChatResponse($httpResponse);
             $requestUsages = [$response->getUsage()];
@@ -389,7 +393,6 @@ abstract class AbstractClient implements ProviderInterface {
                 $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
                 $formattedCount = count($messages); // Track how many messages are already formatted
                 $cancellationToken = $this->cancellationFrom($options);
-                $run = $this->resolveRunContext($options);
 
                 while ($response->hasToolCalls() && $iteration < $maxIterations) {
                     // Abort promptly if cancelled between iterations (e.g. during
@@ -469,6 +472,7 @@ abstract class AbstractClient implements ProviderInterface {
                     ]);
 
                     $httpResponse = $this->sendRequest($request);
+                    $run->getTrace()->recordRequest();
                     $this->handleErrorResponse($httpResponse);
                     $response = $this->parseChatResponse($httpResponse);
                     $requestUsages[] = $response->getUsage();
@@ -484,7 +488,7 @@ abstract class AbstractClient implements ProviderInterface {
                     && $iteration >= $maxIterations
                     && $response->hasToolCalls()
                 ) {
-                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken);
+                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken, $run);
                     $requestUsages[] = $response->getUsage();
                 }
 
@@ -494,7 +498,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $response = new ChatResponse(
                         $response->getMessage(),
                         $response->getModel(),
-                        $this->sumUsages($requestUsages),
+                        Usage::sum($requestUsages),
                         $response->getFinishReason(),
                         $response->getRequestId()
                     );
@@ -535,7 +539,8 @@ abstract class AbstractClient implements ProviderInterface {
                 $response->getModel(),
                 $response->getUsage(),
                 $response->getFinishReason(),
-                $response->getRequestId() ?? $requestId
+                $response->getRequestId() ?? $requestId,
+                $this->nestedRunsOf($run)
             );
 
             // Calculate and attach cost if pricing is configured
@@ -1700,15 +1705,18 @@ abstract class AbstractClient implements ProviderInterface {
         // caller sees the usage of every request of the loop (issue #216).
         $earlierUsages = [];
         $onFinalComplete = $onComplete;
-        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete): void
+        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete, $run): void
         {
-            if ($response instanceof ChatResponse && count($earlierUsages) > 0) {
+            $nestedRuns = $this->nestedRunsOf($run);
+
+            if ($response instanceof ChatResponse && (count($earlierUsages) > 0 || count($nestedRuns) > 0)) {
                 $response = new ChatResponse(
                     $response->getMessage(),
                     $response->getModel(),
-                    $this->sumUsages([...$earlierUsages, $response->getUsage()]),
+                    Usage::sum([...$earlierUsages, $response->getUsage()]),
                     $response->getFinishReason(),
-                    $response->getRequestId()
+                    $response->getRequestId(),
+                    $nestedRuns
                 );
             }
 
@@ -1747,6 +1755,7 @@ abstract class AbstractClient implements ProviderInterface {
                 },
                 $onError
             );
+            $run->getTrace()->recordRequest();
 
             $isFinalTurn = !$turnResponse instanceof ChatResponse || !$turnResponse->hasToolCalls();
 
@@ -1768,7 +1777,7 @@ abstract class AbstractClient implements ProviderInterface {
             if ($iteration >= $maxIterations) {
                 if ($options[ChatOption::FINAL_SYNTHESIS_ON_MAX_ITERATIONS] ?? false) {
                     $earlierUsages[] = $turnResponse->getUsage();
-                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $onToken, $onComplete, $onError);
+                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $run, $onToken, $onComplete, $onError);
 
                     return;
                 }
@@ -1816,6 +1825,7 @@ abstract class AbstractClient implements ProviderInterface {
      * @param array<string, mixed> $options The original streaming options.
      * @param string|null $model The resolved model id.
      * @param CancellationToken|null $cancellationToken The request's token, if any.
+     * @param RunContext $run The run the synthesis turn belongs to.
      * @param callable $onToken Per-token callback (already wrapped).
      * @param callable $onComplete Completion callback (already wrapped).
      * @param callable $onError Error callback (already wrapped).
@@ -1825,6 +1835,7 @@ abstract class AbstractClient implements ProviderInterface {
         array $options,
         ?string $model,
         ?CancellationToken $cancellationToken,
+        RunContext $run,
         callable $onToken,
         callable $onComplete,
         callable $onError
@@ -1844,6 +1855,7 @@ abstract class AbstractClient implements ProviderInterface {
             ->withCancellationToken($cancellationToken);
 
         $this->doStreamChat($request, $onToken, $onComplete, $onError);
+        $run->getTrace()->recordRequest();
     }
 
     /**
@@ -2093,6 +2105,7 @@ abstract class AbstractClient implements ProviderInterface {
             }
 
             $duration = (int) ((microtime(true) - $start) * 1000);
+            $run->getTrace()->recordToolCall($toolCall->getName(), $ok);
 
             if ($ok) {
                 $this->statusEmitter->emit(Status::TOOL_COMPLETED, [
@@ -2559,36 +2572,6 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
-     * Adds up the usage reported by each request of a tool loop.
-     *
-     * Requests that reported no usage are skipped.
-     *
-     * @param array<int, Usage|null> $usages The usage of each request.
-     *
-     * @return Usage|null The summed usage, or null if no request reported any.
-     */
-    private function sumUsages(array $usages): ?Usage {
-        $prompt = 0;
-        $completion = 0;
-        $cached = 0;
-        $cacheWrite = 0;
-        $reported = false;
-
-        foreach ($usages as $usage) {
-            if ($usage === null) {
-                continue;
-            }
-            $reported = true;
-            $prompt += $usage->getPromptTokens();
-            $completion += $usage->getCompletionTokens();
-            $cached += $usage->getCachedTokens();
-            $cacheWrite += $usage->getCacheWriteTokens();
-        }
-
-        return $reported ? new Usage($prompt, $completion, $cached, $cacheWrite) : null;
-    }
-
-    /**
      * Builds the options array for the final synthesis request (ADR-0059).
      *
      * Removes tools and disables auto-execution so the model must answer in
@@ -2631,6 +2614,20 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Returns the nested run results a response of the given run should carry.
+     *
+     * Only the top-level run reports them. A nested run leaves its results with
+     * the run that started it.
+     *
+     * @param RunContext $run The run that produced the response.
+     *
+     * @return RunResult[] The results, or an empty array for a nested run.
+     */
+    private function nestedRunsOf(RunContext $run): array {
+        return $run->getDepth() === 0 ? $run->getStats()->getResults() : [];
+    }
+
+    /**
      * Returns the context of the run that is starting.
      *
      * A context passed in {@see ChatOption::RUN_CONTEXT} belongs to a nested run
@@ -2666,7 +2663,7 @@ abstract class AbstractClient implements ProviderInterface {
      *
      * @return ChatResponse The synthesized text response.
      */
-    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken): ChatResponse {
+    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run): ChatResponse {
         $cancellationToken?->throwIfCancelled();
 
         $synthMessages = $this->synthesisMessages($messages, $options);
@@ -2686,6 +2683,7 @@ abstract class AbstractClient implements ProviderInterface {
         $request = $this->buildChatRequest($synthMessages, $synthOptions)
             ->withCancellationToken($cancellationToken);
         $httpResponse = $this->sendRequest($request);
+        $run->getTrace()->recordRequest();
         $this->handleErrorResponse($httpResponse);
 
         return $this->parseChatResponse($httpResponse);

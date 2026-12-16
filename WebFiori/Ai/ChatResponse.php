@@ -10,6 +10,8 @@
  */
 namespace WebFiori\Ai;
 
+use WebFiori\Ai\Run\RunResult;
+
 /**
  * Represents a chat completion response from an AI provider.
  *
@@ -61,6 +63,13 @@ class ChatResponse {
     private ?Usage $usage;
 
     /**
+     * Results of the nested agent runs started during this response's run.
+     *
+     * @var RunResult[]
+     */
+    private array $nestedRuns;
+
+    /**
      * Creates a new ChatResponse instance.
      *
      * @param Message $message The AI-generated message.
@@ -68,19 +77,23 @@ class ChatResponse {
      * @param Usage|null $usage Token usage information, or null if not available.
      * @param string|null $finishReason The reason generation stopped.
      * @param string|null $requestId Unique request identifier for tracing.
+     * @param RunResult[] $nestedRuns Results of the nested agent runs started
+     *        during the run that produced this response.
      */
     public function __construct(
         Message $message,
         string $model,
         ?Usage $usage = null,
         ?string $finishReason = null,
-        ?string $requestId = null
+        ?string $requestId = null,
+        array $nestedRuns = []
     ) {
         $this->message = $message;
         $this->model = $model;
         $this->usage = $usage;
         $this->finishReason = $finishReason;
         $this->requestId = $requestId;
+        $this->nestedRuns = $nestedRuns;
     }
 
     /**
@@ -99,7 +112,11 @@ class ChatResponse {
             (string) ($data['model'] ?? ''),
             isset($data['usage']) && is_array($data['usage']) ? Usage::fromArray($data['usage']) : null,
             $data['finish_reason'] ?? null,
-            $data['request_id'] ?? null
+            $data['request_id'] ?? null,
+            array_map(
+                fn (array $run): RunResult => RunResult::fromArray($run),
+                array_values(array_filter($data['nested_runs'] ?? [], 'is_array'))
+            )
         );
     }
 
@@ -154,6 +171,36 @@ class ChatResponse {
     }
 
     /**
+     * Returns the results of the nested agent runs started during this run.
+     *
+     * Only the top-level run reports them. A response produced by a nested run
+     * has none, because its results belong to the run that started it. The list is
+     * flat, in the order the nested runs finished, and includes runs nested more
+     * than one level deep.
+     *
+     * @return RunResult[] The results, or an empty array when no agent ran.
+     */
+    public function getNestedRuns(): array {
+        return $this->nestedRuns;
+    }
+
+    /**
+     * Returns the total usage of the whole run: this response's own requests plus
+     * every nested agent run.
+     *
+     * {@see getUsage()} covers only the requests of this run. Each nested run's
+     * usage covers only its own requests, so nothing is counted twice.
+     *
+     * @return Usage|null The total, or null when no request reported usage.
+     */
+    public function getTotalUsage(): ?Usage {
+        return Usage::sum([
+            $this->usage,
+            ...array_map(fn (RunResult $run): ?Usage => $run->getUsage(), $this->nestedRuns),
+        ]);
+    }
+
+    /**
      * Returns the token usage information for this response.
      *
      * When the call ran an auto-executed tool loop, this is the total over
@@ -201,6 +248,7 @@ class ChatResponse {
             'usage' => $this->usage !== null ? $this->usage->toArray() : null,
             'finish_reason' => $this->finishReason,
             'request_id' => $this->requestId,
+            'nested_runs' => array_map(fn (RunResult $run): array => $run->toArray(), $this->nestedRuns),
         ];
     }
 }
