@@ -492,6 +492,65 @@ class ToolCallingTest extends TestCase {
     }
 
     /**
+     * Issue #216: getUsage() must cover every request sent by the tool loop,
+     * not only the last one.
+     *
+     * @test
+     */
+    public function testAutoExecuteUsageCoversAllRequests() {
+        $toolCall = fn (string $id, int $prompt, int $completion) => new HttpResponse(200, [], json_encode([
+            'model' => 'gpt-4o',
+            'choices' => [[
+                'message' => [
+                    'role' => 'assistant',
+                    'content' => null,
+                    'tool_calls' => [[
+                        'id' => $id,
+                        'type' => 'function',
+                        'function' => ['name' => 'lookup', 'arguments' => '{}'],
+                    ]],
+                ],
+                'finish_reason' => 'tool_calls',
+            ]],
+            'usage' => [
+                'prompt_tokens' => $prompt,
+                'completion_tokens' => $completion,
+                'total_tokens' => $prompt + $completion,
+            ],
+        ]));
+
+        $client = new FakeHttpClient();
+        $client->addResponse($toolCall('call_001', 1000, 10));
+        $client->addResponse($toolCall('call_002', 2000, 10));
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'model' => 'gpt-4o',
+            'choices' => [[
+                'message' => ['role' => 'assistant', 'content' => 'done'],
+                'finish_reason' => 'stop',
+            ]],
+            'usage' => ['prompt_tokens' => 3000, 'completion_tokens' => 20, 'total_tokens' => 3020],
+        ])));
+
+        $provider = $this->createOpenAIProvider();
+        $provider->setHttpClient($client);
+
+        $tool = new Tool('lookup', 'Looks something up', ['type' => 'object', 'properties' => new \stdClass()], fn () => 'ok');
+
+        $response = $provider->chat(
+            [new Message('user', 'hi')],
+            ['tools' => [$tool], 'auto_execute_tools' => true]
+        );
+
+        $this->assertCount(3, $client->getRequests());
+
+        $usage = $response->getUsage();
+        $this->assertNotNull($usage);
+        $this->assertSame(6000, $usage->getPromptTokens(), 'prompt tokens summed over all 3 requests');
+        $this->assertSame(40, $usage->getCompletionTokens(), 'completion tokens summed over all 3 requests');
+        $this->assertSame(6040, $usage->getTotalTokens(), 'total tokens summed over all 3 requests');
+    }
+
+    /**
      * @test
      */
     public function testAutoExecuteRespectsMaxIterations() {

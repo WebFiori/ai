@@ -156,6 +156,10 @@ class ChatResponse {
     /**
      * Returns the token usage information for this response.
      *
+     * When the call ran an auto-executed tool loop, this is the total over
+     * every request the loop sent, including the final synthesis pass, not
+     * only the last request.
+     *
      * @return Usage|null The usage data, or null if not reported by the provider.
      */
     public function getUsage(): ?Usage {
