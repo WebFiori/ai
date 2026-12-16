@@ -50,7 +50,7 @@ function billingAgent(bool $finalAnswer = false): AgentTool {
         'lookup_invoices',
         'Returns the invoices of the customer for a month. Always call it before answering.',
         // A required argument: Anthropic rejects a tool call whose input is an
-        // empty list, which is how a call without arguments is sent today.
+        // empty list, which is how a call without arguments is sent today (#226).
         ['type' => 'object', 'properties' => ['month' => ['type' => 'string', 'description' => 'Month as YYYY-MM']], 'required' => ['month']],
         fn (array $args): string => json_encode(['month' => $args['month'] ?? null, 'invoices' => [
             ['id' => 'INV-7', 'amount_usd' => 20, 'date' => '2026-12-01'],
