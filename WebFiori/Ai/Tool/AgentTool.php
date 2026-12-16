@@ -31,6 +31,18 @@ use WebFiori\Ai\Status;
  */
 class AgentTool implements RunAwareToolInterface {
     /**
+     * Hook that runs after each run of the agent, whether it succeeded or failed.
+     *
+     * @var callable|null
+     */
+    private $afterRun = null;
+    /**
+     * Hook that runs before each run of the agent.
+     *
+     * @var callable|null
+     */
+    private $beforeRun = null;
+    /**
      * Conversation messages used in FULL_HISTORY mode.
      *
      * @var Message[]
@@ -99,6 +111,13 @@ class AgentTool implements RunAwareToolInterface {
      * @var RememberStrategyInterface|null
      */
     private ?RememberStrategyInterface $rememberStrategy;
+
+    /**
+     * Resolves the tools of the sub-agent at call time, or null to use the profile's.
+     *
+     * @var callable|null
+     */
+    private $toolsResolver = null;
 
     /**
      * Creates a new AgentTool instance.
@@ -182,107 +201,26 @@ class AgentTool implements RunAwareToolInterface {
             }
         }
 
-        $messages = [];
-        $systemPrompt = $this->profile->render();
-
-        if ($this->memory !== null) {
-            $memories = $this->memory->recall($task);
-
-            if (!empty($memories)) {
-                $systemPrompt .= "\n\n## Relevant Knowledge (from memory)\n";
-
-                foreach ($memories as $m) {
-                    $systemPrompt .= "- ".$m->getText()."\n";
-                }
-            }
-        }
-
-        $messages[] = new Message(Role::SYSTEM, $systemPrompt);
-
-        if ($this->messageStrategy === AgentMessageStrategy::FULL_HISTORY) {
-            foreach ($this->conversationContext as $message) {
-                $messages[] = $message;
-            }
-        }
-
-        $messages[] = new Message(Role::USER, $task);
-
-        $options = $this->options;
-        $profileTools = $this->profile->getTools();
-
-        // The outer run's token wins over one set in the constructor options,
-        // so cancelling the outer run reaches the nested chat() call.
-        if ($run->getCancellationToken() !== null) {
-            $options[ChatOption::CANCELLATION_TOKEN] = $run->getCancellationToken();
-        }
-
-        // The nested run is a child of the calling run: one level deeper, counted
-        // as an agent call, and sharing its limits and results.
-        $child = $run->child($this->name);
-        $options[ChatOption::RUN_CONTEXT] = $child;
-
-        if (!empty($profileTools)) {
-            $options[ChatOption::TOOLS] = $profileTools;
-            $options[ChatOption::AUTO_EXECUTE_TOOLS] = true;
-        }
-
-        $start = microtime(true);
-        $toolCallId = $run->getToolCallId();
-        $run->emit(Status::AGENT_STARTED, ['agent' => $this->name, 'tool_call_id' => $toolCallId]);
+        $result = null;
+        $error = null;
 
         try {
-            $response = $this->provider->chat($messages, $options);
+            if ($this->beforeRun !== null) {
+                ($this->beforeRun)($arguments, $run);
+            }
+
+            return $this->runAgent($arguments, $run, $result);
         } catch (\Throwable $e) {
-            // A failed run still cost what its requests cost. Report it so the
-            // total is not under-counted, then let the failure propagate.
-            $run->emit(Status::AGENT_FAILED, [
-                'agent' => $this->name,
-                'tool_call_id' => $toolCallId,
-                'duration_ms' => (int) ((microtime(true) - $start) * 1000),
-                'ok' => false,
-                'error' => $e->getMessage(),
-            ]);
-            $run->getStats()->addResult(new RunResult(
-                $this->name,
-                '',
-                $child->getTrace()->getUsage(),
-                $child->getTrace()->getRequestCount(),
-                $child->getTrace()->getToolCalls(),
-                (int) ((microtime(true) - $start) * 1000),
-                $e->getMessage(),
-                $child->getTrace()->getCost()
-            ));
+            $error = $e;
 
             throw $e;
-        }
-
-        // Report the nested run to the top-level run: what it cost and what it did.
-        $run->getStats()->addResult(new RunResult(
-            $this->name,
-            $response->getModel(),
-            $response->getUsage(),
-            $child->getTrace()->getRequestCount(),
-            $child->getTrace()->getToolCalls(),
-            (int) ((microtime(true) - $start) * 1000),
-            null,
-            $child->getTrace()->getCost() ?? $response->getCost()
-        ));
-        $run->emit(Status::AGENT_COMPLETED, [
-            'agent' => $this->name,
-            'tool_call_id' => $toolCallId,
-            'duration_ms' => (int) ((microtime(true) - $start) * 1000),
-            'ok' => true,
-        ]);
-
-        if ($this->memory !== null && $this->rememberStrategy !== null) {
-            $facts = $this->rememberStrategy->extract($this->conversationContext, $response->getMessage()->getContent());
-
-            foreach ($facts as $fact) {
-                $this->memory->remember($fact, ['source' => 'agent:'.$this->name]);
+        } finally {
+            // Always runs, so state set up by the before hook is restored even when
+            // the run, or the hook itself, threw.
+            if ($this->afterRun !== null) {
+                ($this->afterRun)($arguments, $run, $result, $error);
             }
         }
-
-        return $response->getMessage()->getContent();
     }
 
     /**
@@ -430,6 +368,46 @@ class AgentTool implements RunAwareToolInterface {
     }
 
     /**
+     * Sets the hooks that wrap each run of the agent.
+     *
+     * `$before` runs before the sub-agent is called, `$after` runs when the run
+     * has ended. `$after` always runs, as in a `finally`, so state that `$before`
+     * set up can be restored even when the run throws. Neither runs when the domain
+     * boundaries of the profile block the task, because no run starts. A
+     * hook that throws propagates its exception. Pass null to remove a hook.
+     *
+     * Signatures:
+     * - `$before`: `function (array $arguments, RunContext $run): void`
+     * - `$after`: `function (array $arguments, RunContext $run, ?RunResult $result, ?\Throwable $error): void`.
+     *   `$result` is the result reported to the calling run, or null when the run
+     *   never reached the sub-agent. `$error` is the exception that ended the run, or null.
+     *
+     * @param callable|null $before The hook to run before each run.
+     * @param callable|null $after The hook to run after each run.
+     */
+    public function setRunHooks(?callable $before, ?callable $after): void {
+        $this->beforeRun = $before;
+        $this->afterRun = $after;
+    }
+
+    /**
+     * Sets a function that chooses the tools of the sub-agent for each run.
+     *
+     * The function is called at the start of every run with the arguments of the
+     * call and the run context, and the tools it returns replace the tools of the
+     * profile for that run. Use it when the tools depend on who is asking. Leaving
+     * agent tools out of the list also keeps agents from nesting further. Pass null
+     * to use the tools of the profile again.
+     *
+     * Signature: `function (array $arguments, RunContext $run): ToolInterface[]`
+     *
+     * @param callable|null $resolver The function, or null to remove it.
+     */
+    public function setToolsResolver(?callable $resolver): void {
+        $this->toolsResolver = $resolver;
+    }
+
+    /**
      * Emits status and metric events for a boundary decision.
      *
      * Routes through the provider's status emitter and metrics callback when
@@ -458,5 +436,154 @@ class AgentTool implements RunAwareToolInterface {
                 $callback($event, array_merge($data, ['timestamp' => (int) (microtime(true) * 1000)]));
             }
         }
+    }
+
+    /**
+     * Returns the tools the sub-agent gets for this run.
+     *
+     * Uses the tools resolver when one is set, and the tools of the profile otherwise.
+     *
+     * @param array<string, mixed> $arguments The arguments provided by the AI model.
+     * @param RunContext $run The run that called this tool.
+     *
+     * @return ToolInterface[] The tools.
+     *
+     * @throws \UnexpectedValueException If the resolver does not return a list of tools.
+     */
+    private function resolveTools(array $arguments, RunContext $run): array {
+        if ($this->toolsResolver === null) {
+            return $this->profile->getTools();
+        }
+
+        $tools = ($this->toolsResolver)($arguments, $run);
+
+        if (!is_array($tools)) {
+            throw new \UnexpectedValueException('The tools resolver of agent "'.$this->name.'" must return an array of tools.');
+        }
+
+        foreach ($tools as $tool) {
+            if (!$tool instanceof ToolInterface) {
+                throw new \UnexpectedValueException('The tools resolver of agent "'.$this->name.'" returned a value that is not a tool.');
+            }
+        }
+
+        return array_values($tools);
+    }
+
+    /**
+     * Runs the sub-agent for one task and reports the run to the calling run.
+     *
+     * @param array<string, mixed> $arguments The arguments provided by the AI model.
+     * @param RunContext $run The run that called this tool.
+     * @param RunResult|null $result Receives the result that was reported, whether
+     *        the run succeeded or failed.
+     *
+     * @return string|ToolResponse The sub-agent's response content.
+     */
+    private function runAgent(array $arguments, RunContext $run, ?RunResult &$result): string|ToolResponse {
+        $task = $arguments['task'];
+        $messages = [];
+        $systemPrompt = $this->profile->render();
+
+        if ($this->memory !== null) {
+            $memories = $this->memory->recall($task);
+
+            if (!empty($memories)) {
+                $systemPrompt .= "\n\n## Relevant Knowledge (from memory)\n";
+
+                foreach ($memories as $m) {
+                    $systemPrompt .= "- ".$m->getText()."\n";
+                }
+            }
+        }
+
+        $messages[] = new Message(Role::SYSTEM, $systemPrompt);
+
+        if ($this->messageStrategy === AgentMessageStrategy::FULL_HISTORY) {
+            foreach ($this->conversationContext as $message) {
+                $messages[] = $message;
+            }
+        }
+
+        $messages[] = new Message(Role::USER, $task);
+
+        $options = $this->options;
+        $profileTools = $this->resolveTools($arguments, $run);
+
+        // The outer run's token wins over one set in the constructor options,
+        // so cancelling the outer run reaches the nested chat() call.
+        if ($run->getCancellationToken() !== null) {
+            $options[ChatOption::CANCELLATION_TOKEN] = $run->getCancellationToken();
+        }
+
+        // The nested run is a child of the calling run: one level deeper, counted
+        // as an agent call, and sharing its limits and results.
+        $child = $run->child($this->name);
+        $options[ChatOption::RUN_CONTEXT] = $child;
+
+        if (!empty($profileTools)) {
+            $options[ChatOption::TOOLS] = $profileTools;
+            $options[ChatOption::AUTO_EXECUTE_TOOLS] = true;
+        }
+
+        $start = microtime(true);
+        $toolCallId = $run->getToolCallId();
+        $run->emit(Status::AGENT_STARTED, ['agent' => $this->name, 'tool_call_id' => $toolCallId]);
+
+        try {
+            $response = $this->provider->chat($messages, $options);
+        } catch (\Throwable $e) {
+            // A failed run still cost what its requests cost. Report it so the
+            // total is not under-counted, then let the failure propagate.
+            $run->emit(Status::AGENT_FAILED, [
+                'agent' => $this->name,
+                'tool_call_id' => $toolCallId,
+                'duration_ms' => (int) ((microtime(true) - $start) * 1000),
+                'ok' => false,
+                'error' => $e->getMessage(),
+            ]);
+            $result = new RunResult(
+                $this->name,
+                '',
+                $child->getTrace()->getUsage(),
+                $child->getTrace()->getRequestCount(),
+                $child->getTrace()->getToolCalls(),
+                (int) ((microtime(true) - $start) * 1000),
+                $e->getMessage(),
+                $child->getTrace()->getCost()
+            );
+            $run->getStats()->addResult($result);
+
+            throw $e;
+        }
+
+        // Report the nested run to the top-level run: what it cost and what it did.
+        $result = new RunResult(
+            $this->name,
+            $response->getModel(),
+            $response->getUsage(),
+            $child->getTrace()->getRequestCount(),
+            $child->getTrace()->getToolCalls(),
+            (int) ((microtime(true) - $start) * 1000),
+            null,
+            $child->getTrace()->getCost() ?? $response->getCost()
+        );
+        $run->getStats()->addResult($result);
+        $run->emit(Status::AGENT_COMPLETED, [
+            'agent' => $this->name,
+            'tool_call_id' => $toolCallId,
+            'duration_ms' => (int) ((microtime(true) - $start) * 1000),
+            'ok' => true,
+        ]);
+
+        if ($this->memory !== null && $this->rememberStrategy !== null) {
+            $facts = $this->rememberStrategy->extract($this->conversationContext, $response->getMessage()->getContent());
+
+            foreach ($facts as $fact) {
+                $this->memory->remember($fact, ['source' => 'agent:'.$this->name]);
+            }
+        }
+
+        return $response->getMessage()->getContent();
     }
 }
