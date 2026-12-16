@@ -19,6 +19,12 @@ namespace WebFiori\Ai;
  * @author Ibrahim
  */
 final class Status {
+    // Agent runs started by an AgentTool. Emitted by the run that called the
+    // agent, with `agent`, `tool_call_id` and, on completion, `duration_ms`, `ok`
+    // and, on failure, `error`.
+    public const AGENT_COMPLETED = 'agent_completed';
+    public const AGENT_FAILED = 'agent_failed';
+    public const AGENT_STARTED = 'agent_started';
     // Domain boundaries
     public const BOUNDARY_ALLOWED = 'boundary_allowed';
     public const BOUNDARY_REDIRECT = 'boundary_redirect';

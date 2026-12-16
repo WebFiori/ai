@@ -227,12 +227,21 @@ class AgentTool implements RunAwareToolInterface {
         }
 
         $start = microtime(true);
+        $toolCallId = $run->getToolCallId();
+        $run->emit(Status::AGENT_STARTED, ['agent' => $this->name, 'tool_call_id' => $toolCallId]);
 
         try {
             $response = $this->provider->chat($messages, $options);
         } catch (\Throwable $e) {
             // A failed run still cost what its requests cost. Report it so the
             // total is not under-counted, then let the failure propagate.
+            $run->emit(Status::AGENT_FAILED, [
+                'agent' => $this->name,
+                'tool_call_id' => $toolCallId,
+                'duration_ms' => (int) ((microtime(true) - $start) * 1000),
+                'ok' => false,
+                'error' => $e->getMessage(),
+            ]);
             $run->getStats()->addResult(new RunResult(
                 $this->name,
                 '',
@@ -258,6 +267,12 @@ class AgentTool implements RunAwareToolInterface {
             null,
             $child->getTrace()->getCost() ?? $response->getCost()
         ));
+        $run->emit(Status::AGENT_COMPLETED, [
+            'agent' => $this->name,
+            'tool_call_id' => $toolCallId,
+            'duration_ms' => (int) ((microtime(true) - $start) * 1000),
+            'ok' => true,
+        ]);
 
         if ($this->memory !== null && $this->rememberStrategy !== null) {
             $facts = $this->rememberStrategy->extract($this->conversationContext, $response->getMessage()->getContent());

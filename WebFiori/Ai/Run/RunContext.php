@@ -11,6 +11,7 @@
 namespace WebFiori\Ai\Run;
 
 use WebFiori\Ai\Cancellation\CancellationToken;
+use WebFiori\Ai\StatusEmitterInterface;
 
 /**
  * Immutable description of one `chat()` or `streamChat()` run.
@@ -43,6 +44,13 @@ final class RunContext {
      * @var int
      */
     private int $depth;
+
+    /**
+     * Where the events of the whole run tree go, or null when there is none.
+     *
+     * @var StatusEmitterInterface|null
+     */
+    private ?StatusEmitterInterface $eventSink;
 
     /**
      * Id of the run that started this one.
@@ -98,7 +106,8 @@ final class RunContext {
         ?string $toolCallId,
         ?CancellationToken $cancellationToken,
         RunStats $stats,
-        RunTrace $trace
+        RunTrace $trace,
+        ?StatusEmitterInterface $eventSink
     ) {
         $this->runId = $runId;
         $this->depth = $depth;
@@ -109,6 +118,7 @@ final class RunContext {
         $this->cancellationToken = $cancellationToken;
         $this->stats = $stats;
         $this->trace = $trace;
+        $this->eventSink = $eventSink;
     }
 
     /**
@@ -137,8 +147,22 @@ final class RunContext {
             null,
             $this->cancellationToken,
             $this->stats,
-            new RunTrace()
+            new RunTrace(),
+            $this->eventSink
         );
+    }
+
+    /**
+     * Sends a status event of this run to the emitter of the run tree.
+     *
+     * The event is tagged with {@see tag()}. Nothing happens when the tree has no
+     * emitter.
+     *
+     * @param string $status A {@see \WebFiori\Ai\Status} constant.
+     * @param array<string, mixed> $context The event data.
+     */
+    public function emit(string $status, array $context = []): void {
+        $this->eventSink?->emit($status, $this->tag($context));
     }
 
     /**
@@ -166,6 +190,15 @@ final class RunContext {
      */
     public function getDepth(): int {
         return $this->depth;
+    }
+
+    /**
+     * Returns the emitter that receives the events of the whole run tree.
+     *
+     * @return StatusEmitterInterface|null The emitter, or null when there is none.
+     */
+    public function getEventSink(): ?StatusEmitterInterface {
+        return $this->eventSink;
     }
 
     /**
@@ -230,11 +263,46 @@ final class RunContext {
      *
      * @param CancellationToken|null $cancellationToken The token of the run tree.
      * @param RunStats|null $stats The shared state. A new one is created when null.
+     * @param StatusEmitterInterface|null $eventSink The emitter that receives the
+     *        events of the whole run tree. The client of the top-level run passes
+     *        its own emitter.
      *
      * @return self The context, at depth 0.
      */
-    public static function root(?CancellationToken $cancellationToken = null, ?RunStats $stats = null): self {
-        return new self(self::newRunId(), 0, null, null, null, null, $cancellationToken, $stats ?? new RunStats(), new RunTrace());
+    public static function root(
+        ?CancellationToken $cancellationToken = null,
+        ?RunStats $stats = null,
+        ?StatusEmitterInterface $eventSink = null
+    ): self {
+        return new self(self::newRunId(), 0, null, null, null, null, $cancellationToken, $stats ?? new RunStats(), new RunTrace(), $eventSink);
+    }
+
+    /**
+     * Adds the keys that identify this run to the data of a status event.
+     *
+     * Every event gets `run_id`. Events of a nested run also get `depth` and
+     * `parent_tool_call_id`, and `agent` when the run is an agent, so a consumer
+     * can tell them from the events of the top-level run. A key that the event
+     * already has is kept, so an event can name another agent than the run that
+     * emits it, as {@see \WebFiori\Ai\Status::AGENT_STARTED} does.
+     *
+     * @param array<string, mixed> $context The event data.
+     *
+     * @return array<string, mixed> The data with the run keys added.
+     */
+    public function tag(array $context): array {
+        $tags = ['run_id' => $this->runId];
+
+        if ($this->depth > 0) {
+            $tags['depth'] = $this->depth;
+            $tags['parent_tool_call_id'] = $this->parentToolCallId;
+
+            if ($this->agent !== null) {
+                $tags['agent'] = $this->agent;
+            }
+        }
+
+        return $context + $tags;
     }
 
     /**
@@ -257,7 +325,8 @@ final class RunContext {
             $toolCallId,
             $this->cancellationToken,
             $this->stats,
-            $this->trace
+            $this->trace,
+            $this->eventSink
         );
     }
 
