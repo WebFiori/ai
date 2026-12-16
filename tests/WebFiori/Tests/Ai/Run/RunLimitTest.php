@@ -1,6 +1,7 @@
 <?php
 namespace WebFiori\Tests\Ai\Run;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use WebFiori\Ai\CallbackStatusEmitter;
 use WebFiori\Ai\ChatOption;
@@ -102,9 +103,7 @@ class RunLimitTest extends TestCase {
         $this->assertStringContainsString('was not run', $depth2ToolResult);
     }
 
-    /**
-     * @dataProvider badLimits
-     */
+    #[DataProvider('badLimits')]
     public function testALimitThatIsNotANonNegativeIntegerIsRejected(string $option, mixed $value): void {
         $http = new FakeHttpClient();
 
