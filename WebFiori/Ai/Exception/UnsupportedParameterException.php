@@ -41,6 +41,15 @@ class UnsupportedParameterException extends ProviderException {
     public const REASON_UNSUPPORTED_VALUE = 'unsupported_value';
 
     /**
+     * Claude field names that differ from the ChatOption keys.
+     *
+     * @var array<string, string>
+     */
+    private const CLAUDE_NAMES = [
+        'stop_sequences' => 'stop',
+    ];
+
+    /**
      * Gemini field names that differ from the ChatOption keys.
      *
      * @var array<string, string>
@@ -138,6 +147,8 @@ class UnsupportedParameterException extends ProviderException {
      * - "`x` and `y` cannot both be specified ..." (reason conflict)
      * - "x: Extra inputs are not permitted" for a top-level field (reason unsupported)
      *
+     * Claude's `stop_sequences` is reported as the `stop` option.
+     *
      * @param string $providerMessage The message of the provider error.
      * @param int $statusCode The HTTP status code.
      * @param string|null $providerErrorCode The provider error code.
@@ -147,16 +158,18 @@ class UnsupportedParameterException extends ProviderException {
      * @return self|null The exception, or null when no refused parameter is recognized.
      */
     public static function fromClaudeMessage(string $providerMessage, int $statusCode, ?string $providerErrorCode, string $message, string $provider): ?self {
+        $name = fn (string $field): string => self::CLAUDE_NAMES[$field] ?? $field;
+
         if (preg_match('/`(\w+)` and `(\w+)` cannot both be specified/', $providerMessage, $m) === 1) {
-            return new self($message, $statusCode, $providerErrorCode, $provider, [$m[1], $m[2]], self::REASON_CONFLICT);
+            return new self($message, $statusCode, $providerErrorCode, $provider, [$name($m[1]), $name($m[2])], self::REASON_CONFLICT);
         }
 
         if (preg_match('/`(\w+)` is deprecated for this model/', $providerMessage, $m) === 1) {
-            return new self($message, $statusCode, $providerErrorCode, $provider, [$m[1]], self::REASON_UNSUPPORTED);
+            return new self($message, $statusCode, $providerErrorCode, $provider, [$name($m[1])], self::REASON_UNSUPPORTED);
         }
 
         if (preg_match('/(?:^|\s)(\w+): Extra inputs are not permitted/', $providerMessage, $m) === 1) {
-            return new self($message, $statusCode, $providerErrorCode, $provider, [$m[1]], self::REASON_UNSUPPORTED);
+            return new self($message, $statusCode, $providerErrorCode, $provider, [$name($m[1])], self::REASON_UNSUPPORTED);
         }
 
         return null;

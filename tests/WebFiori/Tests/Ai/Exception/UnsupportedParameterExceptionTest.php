@@ -32,6 +32,9 @@ class UnsupportedParameterExceptionTest extends TestCase {
             'conflict (captured live)' => ['`temperature` and `top_p` cannot both be specified for this model. Please use only one.', ['temperature', 'top_p'], 'conflict'],
             'extra input (captured live)' => ['frequency_penalty: Extra inputs are not permitted', ['frequency_penalty'], 'unsupported'],
             'inside a Bedrock message' => ['The model returned the following errors: `temperature` is deprecated for this model.', ['temperature'], 'unsupported'],
+            'stop_sequences is the stop option' => ['stop_sequences: Extra inputs are not permitted', ['stop'], 'unsupported'],
+            'stop_sequences in a conflict' => ['`stop_sequences` and `top_p` cannot both be specified for this model.', ['stop', 'top_p'], 'conflict'],
+            'deprecated stop_sequences' => ['`stop_sequences` is deprecated for this model.', ['stop'], 'unsupported'],
         ];
     }
 
