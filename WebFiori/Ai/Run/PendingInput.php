@@ -70,6 +70,21 @@ final class PendingInput {
     }
 
     /**
+     * Returns the result a tool call gets when its tool cannot handle the answer.
+     *
+     * Used for tools that do not implement
+     * {@see \WebFiori\Ai\Tool\InputAwareToolInterface}: the model reads the
+     * answer as the result of the call and decides what to do next.
+     *
+     * @param string $answer The user's answer.
+     *
+     * @return string The result text.
+     */
+    public static function defaultResult(string $answer): string {
+        return 'The user answered: '.$answer;
+    }
+
+    /**
      * Reconstructs a pending input from its array form.
      *
      * @param array<string, mixed> $data The data from {@see toArray()}.

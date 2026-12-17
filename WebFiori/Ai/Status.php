@@ -42,6 +42,9 @@ final class Status {
     public const PAUSED = 'paused';
     // Request lifecycle
     public const PREPARING = 'preparing';
+    // A paused run was resumed with the user's answers (ADR-0066). Carries
+    // `paused_run_id` and `answered`, the tool call ids that got an answer.
+    public const RESUMED = 'resumed';
     public const SENDING_REQUEST = 'sending_request';
     // Emitted before the final tools-off synthesis request issued when the tool
     // loop exits on its iteration cap with pending tool calls (ADR-0059).

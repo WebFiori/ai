@@ -174,6 +174,26 @@ final class ChatOption {
     public const REQUEST_ID = 'request_id';
 
     /**
+     * The state of a paused run to resume (ADR-0066).
+     *
+     * A {@see \WebFiori\Ai\Run\PausedRun}, or the array of its toArray(). The
+     * state carries the conversation, so the messages of the call must be empty.
+     * Needs {@see RESUME_ANSWER}, {@see AUTO_EXECUTE_TOOLS} and the tools of the
+     * paused run in {@see TOOLS}. `null` is a normal call, as if the option were
+     * absent. Anything else is an InvalidConfigException.
+     * {@see \WebFiori\Ai\Provider\AbstractClient::resume()} is the same call.
+     */
+    public const RESUME = 'resume';
+
+    /**
+     * The user's answer to a paused run (ADR-0066).
+     *
+     * A string when exactly one question is pending, or a map from tool call id to
+     * answer. Only allowed together with {@see RESUME}.
+     */
+    public const RESUME_ANSWER = 'resume_answer';
+
+    /**
      * Retry once without a sampling hint the model refused. Off by default.
      *
      * When true and a request fails with UnsupportedParameterException for one of
