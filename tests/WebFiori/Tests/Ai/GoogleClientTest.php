@@ -15,6 +15,7 @@ use WebFiori\Ai\Exception\AuthenticationException;
 use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpResponse;
 use WebFiori\Ai\Message;
@@ -458,6 +459,50 @@ class GoogleClientTest extends TestCase {
         $this->assertEquals('function', $body['contents'][2]['role']);
         $this->assertArrayHasKey('functionResponse', $body['contents'][2]['parts'][0]);
         $this->assertEquals('get_weather', $body['contents'][2]['parts'][0]['functionResponse']['name']);
+    }
+
+    /**
+     * Issue #209: an out-of-range value is a refusal with reason out_of_range.
+     *
+     * @test
+     */
+    public function testOutOfRangeValueThrowsUnsupportedParameterException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['error' => [
+            'code' => 400,
+            'message' => 'Unable to submit request because it has a topP value of 3 but the supported range is from 0 (inclusive) to 1 (inclusive). Update the value and try again.',
+            'status' => 'INVALID_ARGUMENT',
+        ]])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')], ['top_p' => 3.0]);
+            $this->fail('expected UnsupportedParameterException');
+        } catch (UnsupportedParameterException $e) {
+            $this->assertSame(['top_p'], $e->getParameters());
+            $this->assertSame('out_of_range', $e->getReason());
+            $this->assertSame('google', $e->getProvider());
+            $this->assertSame('gemini-1.5-pro', $e->getModel());
+            $this->assertSame('INVALID_ARGUMENT', $e->getProviderErrorCode());
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testOtherInvalidArgumentErrorsStayProviderException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['error' => ['code' => 400, 'message' => 'Request contains an invalid argument.', 'status' => 'INVALID_ARGUMENT']])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')]);
+            $this->fail('expected ProviderException');
+        } catch (ProviderException $e) {
+            $this->assertSame(ProviderException::class, get_class($e));
+        }
     }
 
     /**

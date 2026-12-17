@@ -28,15 +28,19 @@ use WebFiori\Ai\ContextUsage;
 use WebFiori\Ai\CostEstimate;
 use WebFiori\Ai\CostResult;
 use WebFiori\Ai\EmbeddingResponse;
+use WebFiori\Ai\Exception\AiException;
 use WebFiori\Ai\Exception\AuthenticationException;
 use WebFiori\Ai\Exception\ContextOverflowException;
+use WebFiori\Ai\Exception\HttpErrorResponseException;
 use WebFiori\Ai\Exception\HttpException;
 use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\OperationCancelledException;
 use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
+use WebFiori\Ai\Exception\ResumeStateException;
 use WebFiori\Ai\Exception\StreamingException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\CurlHttpClient;
 use WebFiori\Ai\Http\HttpClientInterface;
 use WebFiori\Ai\Http\HttpRequest;
@@ -56,6 +60,11 @@ use WebFiori\Ai\Redaction\RedactionConfig;
 use WebFiori\Ai\Redaction\RedactionService;
 use WebFiori\Ai\RetryConfig;
 use WebFiori\Ai\Role;
+use WebFiori\Ai\Run\PausedRun;
+use WebFiori\Ai\Run\PendingInput;
+use WebFiori\Ai\Run\RunContext;
+use WebFiori\Ai\Run\RunResult;
+use WebFiori\Ai\Run\RunStats;
 use WebFiori\Ai\Status;
 use WebFiori\Ai\StatusEmitterInterface;
 use WebFiori\Ai\Temperature\ChatContext;
@@ -64,7 +73,9 @@ use WebFiori\Ai\Tool\AgentMemory;
 use WebFiori\Ai\Tool\AgentMessageStrategy;
 use WebFiori\Ai\Tool\AgentTool;
 use WebFiori\Ai\Tool\DomainBoundaries;
+use WebFiori\Ai\Tool\InputAwareToolInterface;
 use WebFiori\Ai\Tool\RememberStrategyInterface;
+use WebFiori\Ai\Tool\RunAwareToolInterface;
 use WebFiori\Ai\Tool\ToolCall;
 use WebFiori\Ai\Tool\ToolInterface;
 use WebFiori\Ai\Tool\ToolResponse;
@@ -82,6 +93,13 @@ use WebFiori\Ai\Usage;
  * @author Ibrahim
  */
 abstract class AbstractClient implements ProviderInterface {
+    /**
+     * Options that ChatOption::RETRY_WITHOUT_REFUSED_HINTS may drop. They tune the
+     * answer; options that change what the answer is are never dropped.
+     *
+     * @var string[]
+     */
+    private const SAMPLING_HINTS = ['frequency_penalty', 'presence_penalty', 'temperature', 'top_k', 'top_p'];
     /**
      * Cache implementation for storing responses.
      *
@@ -245,8 +263,24 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::MODEL] = $model;
         }
 
+        // Options the configuration says this model must not receive (ADR-0065).
+        $options = $this->applyDropOptions($options, $model);
+
         $startTime = microtime(true);
         $autoExecute = $options[ChatOption::AUTO_EXECUTE_TOOLS] ?? false;
+        $tools = $options[ChatOption::TOOLS] ?? [];
+
+        // Resuming a paused run (ADR-0066): every check runs before any request.
+        // The conversation comes from the state, without the assistant turn that
+        // asked, which the tool loop adds back with the answered results.
+        $resumeFrom = $this->resolveResume($messages, $options);
+        $answers = [];
+
+        if ($resumeFrom !== null) {
+            $answers = $this->checkResumable($resumeFrom, $options, $tools);
+            $messages = array_slice($resumeFrom->getMessages(), 0, -1);
+        }
+
         $temperature = $options[ChatOption::TEMPERATURE] ?? null;
 
         // Apply temperature strategy if set and temperature not explicitly provided
@@ -256,13 +290,19 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::TEMPERATURE] = $temperature;
         }
 
-        // Recall relevant memories and inject into messages
-        if ($this->memory !== null) {
+        // Recall relevant memories and inject into messages. A resumed run had
+        // them injected when it started.
+        if ($this->memory !== null && $resumeFrom === null) {
             $messages = $this->recallAndInjectMemories($messages);
         }
 
-        $tools = $options[ChatOption::TOOLS] ?? [];
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
+        $run = $resumeFrom !== null
+            ? $this->resumeRunContext($resumeFrom, $answers, $model, $options)
+            : $this->resolveRunContext($options);
+        $endedByTool = null;
+        // At most one retry without a refused sampling hint per call (ADR-0065).
+        $retried = false;
 
         // Resolve mid-loop (between-tool-iterations) truncation configuration
         // up front so misconfiguration fails fast, before any HTTP call.
@@ -289,14 +329,16 @@ abstract class AbstractClient implements ProviderInterface {
 
         // Domain-boundary guardrail: short-circuit off-topic requests before
         // any HTTP call when a DomainBoundaries instance is supplied.
+        // A resumed run passed the check when it started.
         $boundaries = $options[ChatOption::DOMAIN_BOUNDARIES] ?? null;
 
-        if ($boundaries instanceof DomainBoundaries) {
+        if ($boundaries instanceof DomainBoundaries && $resumeFrom === null) {
             $boundaryResponse = $this->applyDomainBoundaries(
                 $boundaries,
                 $messages,
                 $model,
-                $requestId
+                $requestId,
+                $run
             );
 
             if ($boundaryResponse !== null) {
@@ -304,17 +346,20 @@ abstract class AbstractClient implements ProviderInterface {
             }
         }
 
-        $this->statusEmitter->emit(Status::PREPARING, [
+        $this->emitStatus($run, Status::PREPARING, [
             'model' => $model,
             'message_count' => count($messages),
             'tool_count' => count($tools),
         ]);
 
-        // Apply context window strategy if set
-        if ($this->contextStrategy !== null) {
-            $this->statusEmitter->emit(Status::TRUNCATING_CONTEXT, []);
+        // Apply context window strategy if set. A resumed run applies it in the
+        // tool loop, once the answers are part of the conversation.
+        if ($resumeFrom === null) {
+            if ($this->contextStrategy !== null) {
+                $this->emitStatus($run, Status::TRUNCATING_CONTEXT, []);
+            }
+            $messages = $this->applyContextStrategy($messages, $tools);
         }
-        $messages = $this->applyContextStrategy($messages, $tools);
 
         // Check cache (skip if auto_execute_tools is enabled due to side effects)
         $cacheKey = null;
@@ -343,7 +388,7 @@ abstract class AbstractClient implements ProviderInterface {
                     ['key' => $cacheKey]
                 ));
 
-                $this->statusEmitter->emit(Status::CACHE_HIT, ['key' => $cacheKey]);
+                $this->emitStatus($run, Status::CACHE_HIT, ['key' => $cacheKey]);
 
                 return $cached->getData();
             }
@@ -353,7 +398,7 @@ abstract class AbstractClient implements ProviderInterface {
                 ['key' => $cacheKey]
             ));
 
-            $this->statusEmitter->emit(Status::CACHE_MISS, []);
+            $this->emitStatus($run, Status::CACHE_MISS, []);
         }
 
         $this->logInfo('Chat request started', [
@@ -368,26 +413,45 @@ abstract class AbstractClient implements ProviderInterface {
         ));
 
         try {
-            $this->statusEmitter->emit(Status::SENDING_REQUEST, [
-                'model' => $model,
-                'iteration' => 0,
-            ]);
+            $httpResponse = null;
 
-            $request = $this->buildChatRequest($messages, $options);
-            $request = $request->withCancellationToken($this->cancellationFrom($options));
-            $httpResponse = $this->sendRequest($request);
-            $this->handleErrorResponse($httpResponse);
-            $response = $this->parseChatResponse($httpResponse);
+            if ($resumeFrom === null) {
+                $this->emitStatus($run, Status::SENDING_REQUEST, [
+                    'model' => $model,
+                    'iteration' => 0,
+                ]);
+
+                $request = $this->buildChatRequest($messages, $options);
+                $request = $request->withCancellationToken($this->cancellationFrom($options));
+                [$request, $httpResponse] = $this->sendChatRequest(
+                    $request,
+                    fn (array $retryOptions): HttpRequest => $this->buildChatRequest($messages, $retryOptions)
+                        ->withCancellationToken($this->cancellationFrom($retryOptions)),
+                    $options,
+                    $model,
+                    $run,
+                    $retried
+                );
+                $response = $this->parseChatResponse($httpResponse);
+                $this->recordResponse($run, $response);
+                $requestUsages = [$response->getUsage()];
+            } else {
+                // The tool loop continues with the assistant turn that asked. No
+                // request was sent for it in this call.
+                $response = new ChatResponse($resumeFrom->getMessages()[count($resumeFrom->getMessages()) - 1], $resumeFrom->getModel());
+                $requestUsages = [$resumeFrom->getUsage()];
+            }
 
             $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
 
             if ($autoExecute && count($tools) > 0) {
-                $iteration = 0;
+                // A resumed run continues the count of the run that paused.
+                $iteration = $resumeFrom !== null ? $resumeFrom->getIteration() - 1 : 0;
                 $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
                 $formattedCount = count($messages); // Track how many messages are already formatted
                 $cancellationToken = $this->cancellationFrom($options);
 
-                while ($response->hasToolCalls() && $iteration < $maxIterations) {
+                while ($resumeFrom !== null || ($response->hasToolCalls() && $iteration < $maxIterations)) {
                     // Abort promptly if cancelled between iterations (e.g. during
                     // a long multi-tool turn), rather than only at the next HTTP
                     // boundary.
@@ -398,7 +462,27 @@ abstract class AbstractClient implements ProviderInterface {
                     $messages[] = $response->getMessage();
 
                     $toolCalls = $response->getMessage()->getToolCalls();
-                    $toolResults = $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $cancellationToken);
+                    $toolResults = $resumeFrom !== null
+                        ? $this->resumedToolResults($resumeFrom, $answers, $tools, $toolCalls, $parallelTools, $messages, $run)
+                        : $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $run);
+
+                    // A tool asked the user a question: stop here and hand the state
+                    // of the run to the caller (ADR-0066).
+                    $pausedRun = $this->pauseRun($toolResults, $messages, $iteration, $model, $run, $requestUsages);
+
+                    if ($pausedRun !== null) {
+                        $response = new ChatResponse(
+                            new Message(Role::ASSISTANT, ''),
+                            $response->getModel(),
+                            $pausedRun->getUsage(),
+                            ChatResponse::FINISH_PAUSED,
+                            null,
+                            [],
+                            $pausedRun
+                        );
+
+                        break;
+                    }
 
                     foreach ($toolResults as $toolCallId => $result) {
                         $this->logDebug('Tool executed', [
@@ -415,11 +499,32 @@ abstract class AbstractClient implements ProviderInterface {
                         );
                     }
 
+                    // Every tool of this iteration produced the final answer, so
+                    // asking the model again would only make it repeat it.
+                    $finalResponse = $this->finalToolResponse($toolResults, $response->getModel());
+
+                    if ($finalResponse !== null) {
+                        $response = $finalResponse;
+                        $endedByTool = implode(',', array_column($toolResults, 'name'));
+
+                        break;
+                    }
+
                     // Re-apply the context window strategy *between* iterations
                     // when opted in, keeping the accumulating conversation within
                     // budget. Pairing-safe truncation removes whole tool-call
                     // groups, so outgoing requests stay provider-valid.
-                    if ($truncateBetweenIterations && $this->contextStrategy !== null) {
+                    if ($resumeFrom !== null) {
+                        // The first request of a resumed run: no earlier request to
+                        // extend, and the context strategy sees the answers.
+                        $resumeFrom = null;
+
+                        if ($this->contextStrategy !== null) {
+                            $this->emitStatus($run, Status::TRUNCATING_CONTEXT, ['iteration' => $iteration]);
+                        }
+                        $messages = $this->applyContextStrategy($messages, $tools);
+                        $rebuild = true;
+                    } elseif ($truncateBetweenIterations && $this->contextStrategy !== null) {
                         $messagesBeforeTruncation = $messages;
                         $messages = $this->truncateBetweenToolIterations(
                             $messages,
@@ -435,7 +540,7 @@ abstract class AbstractClient implements ProviderInterface {
                             // request no longer corresponds to the leading messages
                             // and cannot be extended. Build the next request from
                             // scratch instead of asking a provider to append to it.
-                            $this->statusEmitter->emit(Status::TRUNCATING_CONTEXT, [
+                            $this->emitStatus($run, Status::TRUNCATING_CONTEXT, [
                                 'iteration' => $iteration,
                             ]);
                             $rebuild = true;
@@ -459,14 +564,23 @@ abstract class AbstractClient implements ProviderInterface {
 
                     $formattedCount = count($messages);
 
-                    $this->statusEmitter->emit(Status::SENDING_REQUEST, [
+                    $this->emitStatus($run, Status::SENDING_REQUEST, [
                         'model' => $model,
                         'iteration' => $iteration,
                     ]);
 
-                    $httpResponse = $this->sendRequest($request);
-                    $this->handleErrorResponse($httpResponse);
+                    [$request, $httpResponse] = $this->sendChatRequest(
+                        $request,
+                        fn (array $retryOptions): HttpRequest => $this->buildChatRequest($messages, $retryOptions)
+                            ->withCancellationToken($cancellationToken),
+                        $options,
+                        $model,
+                        $run,
+                        $retried
+                    );
                     $response = $this->parseChatResponse($httpResponse);
+                    $this->recordResponse($run, $response);
+                    $requestUsages[] = $response->getUsage();
                 }
 
                 // Final synthesis pass (ADR-0059): the loop exited while the
@@ -479,7 +593,23 @@ abstract class AbstractClient implements ProviderInterface {
                     && $iteration >= $maxIterations
                     && $response->hasToolCalls()
                 ) {
-                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken);
+                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken, $run, $retried);
+                    $requestUsages[] = $response->getUsage();
+                }
+
+                // The response describes the last request only, or no request when
+                // a tool ended the loop. Report the usage of every request the tool
+                // loop sent (issue #216).
+                if (count($requestUsages) > 1 || $endedByTool !== null) {
+                    $response = new ChatResponse(
+                        $response->getMessage(),
+                        $response->getModel(),
+                        Usage::sum($requestUsages),
+                        $response->getFinishReason(),
+                        $response->getRequestId(),
+                        [],
+                        $response->getPausedRun()
+                    );
                 }
             }
 
@@ -500,7 +630,7 @@ abstract class AbstractClient implements ProviderInterface {
             $this->emitMetric('request.completed', array_merge(
                 $this->buildBaseMetricData($requestId, $this->getName(), $response->getModel()),
                 [
-                    'status_code' => $httpResponse->getStatusCode(),
+                    'status_code' => $httpResponse?->getStatusCode(),
                     'latency_ms' => $durationMs,
                     'prompt_tokens' => $response->getUsage()?->getPromptTokens(),
                     'completion_tokens' => $response->getUsage()?->getCompletionTokens(),
@@ -517,7 +647,9 @@ abstract class AbstractClient implements ProviderInterface {
                 $response->getModel(),
                 $response->getUsage(),
                 $response->getFinishReason(),
-                $response->getRequestId() ?? $requestId
+                $response->getRequestId() ?? $requestId,
+                $this->nestedRunsOf($run),
+                $response->getPausedRun()
             );
 
             // Calculate and attach cost if pricing is configured
@@ -574,13 +706,14 @@ abstract class AbstractClient implements ProviderInterface {
 
             $this->emitAudit($auditEntry);
 
-            $this->statusEmitter->emit(Status::COMPLETED, [
+            $this->emitStatus($run, Status::COMPLETED, [
                 'model' => $response->getModel(),
                 'duration_ms' => $durationMs,
                 'total_tokens' => $response->getUsage()?->getTotalTokens(),
                 'cost' => $response->getCost()?->getTotal(),
                 'currency' => $response->getCost()?->getCurrency(),
-            ]);
+            ] + ($endedByTool !== null ? ['ended_by_tool' => $endedByTool] : [])
+              + ($response->isPaused() ? ['paused' => true] : []));
 
             // Extract and store facts from the response
             if ($this->memory !== null && $this->rememberStrategy !== null) {
@@ -612,7 +745,7 @@ abstract class AbstractClient implements ProviderInterface {
                 ]
             ));
 
-            $this->statusEmitter->emit(Status::CANCELLED, [
+            $this->emitStatus($run, Status::CANCELLED, [
                 'latency_ms' => $durationMs,
             ]);
 
@@ -639,7 +772,7 @@ abstract class AbstractClient implements ProviderInterface {
                 ]
             ));
 
-            $this->statusEmitter->emit(Status::ERROR, [
+            $this->emitStatus($run, Status::ERROR, [
                 'error' => $e->getMessage(),
                 'type' => get_class($e),
             ]);
@@ -1239,6 +1372,40 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Resumes a paused run with the user's answers (ADR-0066).
+     *
+     * The same as calling {@see chat()} with no messages and the state and answers
+     * in {@see ChatOption::RESUME} and {@see ChatOption::RESUME_ANSWER}. The options
+     * of this call apply to the rest of the run. They need
+     * {@see ChatOption::AUTO_EXECUTE_TOOLS} and the tools of the paused run in
+     * {@see ChatOption::TOOLS}.
+     *
+     * ```php
+     * $response = $client->chat($messages, $options);
+     *
+     * if ($response->isPaused()) {
+     *     $store->save($response->getPausedRun()->toArray());
+     *     // ... later, with the user's answer:
+     *     $response = $client->resume(PausedRun::fromArray($store->load()), 'yes', $options);
+     * }
+     * ```
+     *
+     * @param PausedRun $state The state of the paused run.
+     * @param string|array<string, string> $answer The answer, when one question is
+     *        pending, or a map from tool call id to answer.
+     * @param array<string, mixed> $options The chat options of the rest of the run.
+     *
+     * @return ChatResponse The response. It is paused again when a tool asks again.
+     *
+     * @throws InvalidConfigException If the options cannot resume a run.
+     * @throws ResumeStateException If the answers do not fit the
+     *         questions, or a tool of the paused run is not in the options.
+     */
+    public function resume(PausedRun $state, string|array $answer, array $options = []): ChatResponse {
+        return $this->chat([], [ChatOption::RESUME => $state, ChatOption::RESUME_ANSWER => $answer] + $options);
+    }
+
+    /**
      * Sets the cache implementation for storing responses.
      *
      * When a cache is set, responses from chat() and embed() calls will be
@@ -1462,6 +1629,12 @@ abstract class AbstractClient implements ProviderInterface {
      * If a context window strategy is set, messages are automatically truncated
      * to fit within the configured token limit.
      *
+     * In the tool loop, a tool that asks the user a question pauses the stream:
+     * $onComplete receives the paused response ({@see ChatResponse::isPaused()})
+     * and no tokens of that turn are streamed. {@see ChatOption::RESUME} and
+     * {@see ChatOption::RESUME_ANSWER} resume a paused run and stream the rest,
+     * with the same checks as {@see resume()} (ADR-0066).
+     *
      * @param Message[] $messages An array of messages forming the conversation.
      * @param callable $onToken Callback invoked for each token received.
      *        Signature: function(string $token): void
@@ -1492,13 +1665,35 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::MODEL] = $model;
         }
 
+        // Options the configuration says this model must not receive (ADR-0065).
+        $options = $this->applyDropOptions($options, $model);
+
         $tools = $options[ChatOption::TOOLS] ?? [];
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
         $startTime = microtime(true);
         $tokenCount = 0;
 
-        // Apply context window strategy if set
-        $messages = $this->applyContextStrategy($messages, $tools);
+        // Resuming a paused run (ADR-0066): every check runs before the stream
+        // starts. The tool loop continues with the answered iteration.
+        $resumeFrom = $this->resolveResume($messages, $options);
+        $answers = [];
+
+        if ($resumeFrom !== null) {
+            $answers = $this->checkResumable($resumeFrom, $options, $tools);
+            $messages = array_slice($resumeFrom->getMessages(), 0, -1);
+        }
+
+        // Resolve the run once, so its limits are checked before anything is sent
+        // and the streaming tool loop uses the same run.
+        $options[ChatOption::RUN_CONTEXT] = $resumeFrom !== null
+            ? $this->resumeRunContext($resumeFrom, $answers, $model, $options)
+            : $this->resolveRunContext($options);
+
+        // Apply context window strategy if set. A resumed run applies it in the
+        // tool loop, once the answers are part of the conversation.
+        if ($resumeFrom === null) {
+            $messages = $this->applyContextStrategy($messages, $tools);
+        }
 
         $this->logInfo('Stream chat request started', [
             'provider' => $this->getName(),
@@ -1596,10 +1791,36 @@ abstract class AbstractClient implements ProviderInterface {
                     $tools,
                     $wrappedOnToken,
                     $wrappedOnComplete,
-                    $wrappedOnError
+                    $wrappedOnError,
+                    $resumeFrom,
+                    $answers
                 );
             } else {
-                $this->doStreamChat($request, $wrappedOnToken, $wrappedOnComplete, $wrappedOnError);
+                $retried = false;
+                $this->sendStreamChatRequest(
+                    $request,
+                    fn (array $retryOptions): HttpRequest => $this->buildStreamChatRequest($messages, $retryOptions)
+                        ->withCancellationToken($this->cancellationFrom($retryOptions)),
+                    $options,
+                    $model,
+                    null,
+                    $retried,
+                    $wrappedOnToken,
+                    $wrappedOnComplete,
+                    $wrappedOnError
+                );
+            }
+        } catch (HttpErrorResponseException $e) {
+            // The provider answered with an error status. Map it like chat() does,
+            // so a refused request is not mistaken for an empty answer (#231).
+            $error = $this->mapStreamingErrorResponse($e, $model);
+
+            // onError's contract is a StreamingException, so the mapped error is
+            // its previous exception. Without onError the mapped error is thrown.
+            $wrappedOnError(new StreamingException($error->getMessage(), $error->getCode(), $error));
+
+            if ($onError === null) {
+                throw $error;
             }
         } catch (OperationCancelledException $e) {
             // On cancellation, surface the accumulated partial response via the
@@ -1646,6 +1867,9 @@ abstract class AbstractClient implements ProviderInterface {
      * @param callable $onToken Per-token callback (already wrapped).
      * @param callable $onComplete Completion callback (already wrapped).
      * @param callable $onError Error callback (already wrapped).
+     * @param PausedRun|null $resumeFrom The paused run this call resumes, if any.
+     *        Its answered iteration is handled before the first request.
+     * @param array<string, string> $answers The answers by tool call id.
      */
     private function streamToolLoop(
         array $messages,
@@ -1654,7 +1878,9 @@ abstract class AbstractClient implements ProviderInterface {
         array $tools,
         callable $onToken,
         callable $onComplete,
-        callable $onError
+        callable $onError,
+        ?PausedRun $resumeFrom = null,
+        array $answers = []
     ): void {
         if (!$this->supportsStreamingToolCalls()) {
             // The provider's streaming path cannot surface tool calls, so an
@@ -1674,7 +1900,88 @@ abstract class AbstractClient implements ProviderInterface {
         $maxIterations = $options[ChatOption::MAX_TOOL_ITERATIONS] ?? 10;
         $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
         $cancellationToken = $this->cancellationFrom($options);
+        $run = $this->resolveRunContext($options);
         $iteration = 0;
+        // At most one retry without a refused sampling hint per call (ADR-0065).
+        $retried = false;
+
+        // Usage of the tool-call turns that came before the response handed to
+        // the caller. The final response is added to it on completion, so the
+        // caller sees the usage of every request of the loop (issue #216).
+        $earlierUsages = [];
+        $onFinalComplete = $onComplete;
+        $onComplete = function ($response) use (&$earlierUsages, $onFinalComplete, $run): void
+        {
+            $nestedRuns = $this->nestedRunsOf($run);
+
+            if ($response instanceof ChatResponse && (count($earlierUsages) > 0 || count($nestedRuns) > 0)) {
+                $response = new ChatResponse(
+                    $response->getMessage(),
+                    $response->getModel(),
+                    Usage::sum([...$earlierUsages, $response->getUsage()]),
+                    $response->getFinishReason(),
+                    $response->getRequestId(),
+                    $nestedRuns,
+                    $response->getPausedRun()
+                );
+            }
+
+            $onFinalComplete($response);
+        };
+
+        // Adds the results of one iteration to the conversation. Returns true when
+        // they end the run: a tool asked the user (ADR-0066), or every tool gave
+        // the final answer, which is streamed as one chunk.
+        $addResults = function (array $toolResults, string $turnModel) use (&$messages, &$iteration, &$earlierUsages, $model, $run, $onToken, $onComplete): bool
+        {
+            $pausedRun = $this->pauseRun($toolResults, $messages, $iteration, $model, $run, $earlierUsages);
+
+            if ($pausedRun !== null) {
+                // No usage of its own: the usage of the turns so far is added on completion.
+                $onComplete(new ChatResponse(new Message(Role::ASSISTANT, ''), $turnModel, null, ChatResponse::FINISH_PAUSED, null, [], $pausedRun));
+
+                return true;
+            }
+
+            foreach ($toolResults as $toolCallId => $result) {
+                $messages[] = new Message(
+                    Role::TOOL,
+                    '',
+                    [],
+                    new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
+                );
+            }
+
+            $finalResponse = $this->finalToolResponse($toolResults, $turnModel);
+
+            if ($finalResponse !== null) {
+                $onToken($finalResponse->getMessage()->getContent());
+                $onComplete($finalResponse);
+
+                return true;
+            }
+
+            return false;
+        };
+
+        if ($resumeFrom !== null) {
+            // The iteration that paused, now with the answers. The count, the usage
+            // and the conversation continue from the paused run.
+            $iteration = $resumeFrom->getIteration();
+            $earlierUsages = [$resumeFrom->getUsage()];
+            $asked = $resumeFrom->getMessages()[count($resumeFrom->getMessages()) - 1];
+            $messages[] = $asked;
+            $toolResults = $this->resumedToolResults($resumeFrom, $answers, $tools, $asked->getToolCalls(), $parallelTools, $messages, $run);
+
+            if ($addResults($toolResults, $resumeFrom->getModel())) {
+                return;
+            }
+
+            if ($this->contextStrategy !== null) {
+                $this->emitStatus($run, Status::TRUNCATING_CONTEXT, ['iteration' => $iteration]);
+            }
+            $messages = $this->applyContextStrategy($messages, $tools);
+        }
 
         while (true) {
             $cancellationToken?->throwIfCancelled();
@@ -1693,13 +2000,19 @@ abstract class AbstractClient implements ProviderInterface {
             $request = $this->buildStreamChatRequest($messages, $options)
                 ->withCancellationToken($cancellationToken);
 
-            $this->statusEmitter->emit(Status::SENDING_REQUEST, [
+            $this->emitStatus($run, Status::SENDING_REQUEST, [
                 'model' => $model,
                 'iteration' => $iteration,
             ]);
 
-            $this->doStreamChat(
+            $this->sendStreamChatRequest(
                 $request,
+                fn (array $retryOptions): HttpRequest => $this->buildStreamChatRequest($messages, $retryOptions)
+                    ->withCancellationToken($cancellationToken),
+                $options,
+                $model,
+                $run,
+                $retried,
                 function (string $token) use (&$bufferedTokens): void {
                     $bufferedTokens[] = $token;
                 },
@@ -1708,6 +2021,7 @@ abstract class AbstractClient implements ProviderInterface {
                 },
                 $onError
             );
+            $run->getTrace()->recordRequest();
 
             $isFinalTurn = !$turnResponse instanceof ChatResponse || !$turnResponse->hasToolCalls();
 
@@ -1728,7 +2042,8 @@ abstract class AbstractClient implements ProviderInterface {
             // the model answers in text; its tokens DO stream to the caller.
             if ($iteration >= $maxIterations) {
                 if ($options[ChatOption::FINAL_SYNTHESIS_ON_MAX_ITERATIONS] ?? false) {
-                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $onToken, $onComplete, $onError);
+                    $earlierUsages[] = $turnResponse->getUsage();
+                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $run, $retried, $onToken, $onComplete, $onError);
 
                     return;
                 }
@@ -1741,6 +2056,7 @@ abstract class AbstractClient implements ProviderInterface {
             $cancellationToken?->throwIfCancelled();
 
             $iteration++;
+            $earlierUsages[] = $turnResponse->getUsage();
             $messages[] = $turnResponse->getMessage();
 
             $toolResults = $this->executeTools(
@@ -1748,17 +2064,102 @@ abstract class AbstractClient implements ProviderInterface {
                 $turnResponse->getMessage()->getToolCalls(),
                 $parallelTools,
                 $messages,
-                $cancellationToken
+                $run
             );
 
-            foreach ($toolResults as $toolCallId => $result) {
-                $messages[] = new Message(
-                    Role::TOOL,
-                    '',
-                    [],
-                    new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
-                );
+            if ($addResults($toolResults, $turnResponse->getModel())) {
+                return;
             }
+        }
+    }
+
+    /**
+     * Sends a chat request and raises its error, retrying once without a refused
+     * sampling hint when the call asks for it (ChatOption::RETRY_WITHOUT_REFUSED_HINTS).
+     *
+     * A dropped hint is removed from $options, so later requests of the call do
+     * not send it either.
+     *
+     * @param HttpRequest $request The request to send first.
+     * @param callable $rebuild Builds a whole request from options: function (array $options): HttpRequest.
+     * @param array<string, mixed> $options The options of the call.
+     * @param string|null $model The model of the call.
+     * @param RunContext $run The run, whose trace counts every request sent.
+     * @param bool $retried Whether the call already retried. Set to true when this request retries.
+     *
+     * @return array{0: HttpRequest, 1: HttpResponse} The request that was answered, and its response.
+     *
+     * @throws AiException The provider's error, when the request fails and is not retried.
+     */
+    private function sendChatRequest(HttpRequest $request, callable $rebuild, array &$options, ?string $model, RunContext $run, bool &$retried): array {
+        $httpResponse = $this->sendRequest($request);
+        $run->getTrace()->recordRequest();
+
+        try {
+            $this->raiseForChatResponse($httpResponse, $model);
+        } catch (UnsupportedParameterException $e) {
+            $hint = $this->droppableHint($e, $options, $retried);
+
+            if ($hint === null) {
+                throw $e;
+            }
+
+            $retried = true;
+            $this->dropRefusedHint($options, $hint, $e, $model);
+            $request = $rebuild($options);
+            $httpResponse = $this->sendRequest($request);
+            $run->getTrace()->recordRequest();
+            $this->raiseForChatResponse($httpResponse, $model);
+        }
+
+        return [$request, $httpResponse];
+    }
+
+    /**
+     * Streams a chat request, retrying once without a refused sampling hint when
+     * the call asks for it (ChatOption::RETRY_WITHOUT_REFUSED_HINTS).
+     *
+     * A refusal arrives before any token, so nothing is streamed twice. A dropped
+     * hint is removed from $options, so later turns of the call do not send it.
+     * Errors that are not retried are rethrown unchanged for streamChat() to report.
+     *
+     * @param HttpRequest $request The request to send first.
+     * @param callable $rebuild Builds a whole request from options: function (array $options): HttpRequest.
+     * @param array<string, mixed> $options The options of the call.
+     * @param string|null $model The model of the call.
+     * @param RunContext|null $run The run whose trace counts a refused request, if any.
+     * @param bool $retried Whether the call already retried. Set to true when this request retries.
+     * @param callable $onToken Per-token callback.
+     * @param callable $onComplete Completion callback.
+     * @param callable $onError Error callback.
+     *
+     * @throws HttpErrorResponseException When the request fails and is not retried.
+     */
+    private function sendStreamChatRequest(
+        HttpRequest $request,
+        callable $rebuild,
+        array &$options,
+        ?string $model,
+        ?RunContext $run,
+        bool &$retried,
+        callable $onToken,
+        callable $onComplete,
+        callable $onError
+    ): void {
+        try {
+            $this->doStreamChat($request, $onToken, $onComplete, $onError);
+        } catch (HttpErrorResponseException $e) {
+            $refusal = $this->mapStreamingErrorResponse($e, $model);
+            $hint = $refusal instanceof UnsupportedParameterException ? $this->droppableHint($refusal, $options, $retried) : null;
+
+            if ($hint === null) {
+                throw $e;
+            }
+
+            $run?->getTrace()->recordRequest();
+            $retried = true;
+            $this->dropRefusedHint($options, $hint, $refusal, $model);
+            $this->doStreamChat($rebuild($options), $onToken, $onComplete, $onError);
         }
     }
 
@@ -1775,6 +2176,8 @@ abstract class AbstractClient implements ProviderInterface {
      * @param array<string, mixed> $options The original streaming options.
      * @param string|null $model The resolved model id.
      * @param CancellationToken|null $cancellationToken The request's token, if any.
+     * @param RunContext $run The run the synthesis turn belongs to.
+     * @param bool $retried Whether the call already retried without a refused hint.
      * @param callable $onToken Per-token callback (already wrapped).
      * @param callable $onComplete Completion callback (already wrapped).
      * @param callable $onError Error callback (already wrapped).
@@ -1784,6 +2187,8 @@ abstract class AbstractClient implements ProviderInterface {
         array $options,
         ?string $model,
         ?CancellationToken $cancellationToken,
+        RunContext $run,
+        bool &$retried,
         callable $onToken,
         callable $onComplete,
         callable $onError
@@ -1793,7 +2198,7 @@ abstract class AbstractClient implements ProviderInterface {
         $synthMessages = $this->synthesisMessages($messages, $options);
         $synthOptions = $this->synthesisOptions($options);
 
-        $this->statusEmitter->emit(Status::FINAL_SYNTHESIS, ['model' => $model]);
+        $this->emitStatus($run, Status::FINAL_SYNTHESIS, ['model' => $model]);
         $this->logInfo('Final synthesis pass (streaming tool loop hit iteration cap)', [
             'provider' => $this->getName(),
             'model' => $model,
@@ -1802,7 +2207,19 @@ abstract class AbstractClient implements ProviderInterface {
         $request = $this->buildStreamChatRequest($synthMessages, $synthOptions)
             ->withCancellationToken($cancellationToken);
 
-        $this->doStreamChat($request, $onToken, $onComplete, $onError);
+        $this->sendStreamChatRequest(
+            $request,
+            fn (array $retryOptions): HttpRequest => $this->buildStreamChatRequest($synthMessages, $retryOptions)
+                ->withCancellationToken($cancellationToken),
+            $synthOptions,
+            $model,
+            $run,
+            $retried,
+            $onToken,
+            $onComplete,
+            $onError
+        );
+        $run->getTrace()->recordRequest();
     }
 
     /**
@@ -1844,6 +2261,39 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Removes the chat options the client configuration says the model must not receive.
+     *
+     * The options are removed once, before the first request is built, so every
+     * request of the call (tool-loop iterations and the final synthesis included)
+     * is sent without them. A debug line names the removed options.
+     *
+     * @param array<string, mixed> $options The chat options of the call.
+     * @param string|null $model The model the call uses, after aliases are resolved.
+     *
+     * @return array<string, mixed> The options without the dropped ones.
+     */
+    private function applyDropOptions(array $options, ?string $model): array {
+        $dropped = [];
+
+        foreach ($this->configObject->getDropOptionsFor((string) $model) as $option) {
+            if (array_key_exists($option, $options)) {
+                unset($options[$option]);
+                $dropped[] = $option;
+            }
+        }
+
+        if (count($dropped) > 0) {
+            $this->logDebug('Option dropped by config', [
+                'provider' => $this->getName(),
+                'model' => $model,
+                'options' => $dropped,
+            ]);
+        }
+
+        return $options;
+    }
+
+    /**
      * Evaluates the domain boundary and, when the latest user message is out of
      * scope, returns a synthetic ChatResponse without any HTTP call.
      *
@@ -1856,6 +2306,7 @@ abstract class AbstractClient implements ProviderInterface {
      * @param Message[] $messages The conversation messages.
      * @param string|null $model The resolved model name.
      * @param string $requestId The request identifier.
+     * @param RunContext $run The run the request belongs to.
      *
      * @return ChatResponse|null A synthetic redirect response, or null to proceed.
      */
@@ -1863,7 +2314,8 @@ abstract class AbstractClient implements ProviderInterface {
         DomainBoundaries $boundaries,
         array $messages,
         ?string $model,
-        string $requestId
+        string $requestId,
+        RunContext $run
     ): ?ChatResponse {
         $question = $this->latestUserMessage($messages);
 
@@ -1879,7 +2331,8 @@ abstract class AbstractClient implements ProviderInterface {
             $decision->toArray()
         );
         $this->emitMetric($decision->isBlocked() ? 'boundary.blocked' : 'boundary.allowed', $traceData);
-        $this->statusEmitter->emit(
+        $this->emitStatus(
+            $run,
             $enforced ? Status::BOUNDARY_REDIRECT : Status::BOUNDARY_ALLOWED,
             $decision->toArray()
         );
@@ -1954,11 +2407,18 @@ abstract class AbstractClient implements ProviderInterface {
      * @param ToolCall[] $toolCalls The tool calls to execute.
      * @param bool $parallel Reserved for future parallel execution support.
      * @param Message[] $messages The current conversation messages for context injection.
+     * @param RunContext $run The run the tool calls belong to. Tools that implement
+     *        {@see RunAwareToolInterface} receive it with the id of their tool call.
+     *
+     * @param array<string, string> $answers The user's answers of a resumed run, by
+     *        tool call id. A call with an answer is handled with it instead of run
+     *        again (ADR-0066).
      *
      * @return array<string, array{name: string, output: string, duration_ms: int, ok: bool}> Results keyed by tool call ID.
      */
-    private function executeTools(array $tools, array $toolCalls, bool $parallel, array $messages = [], ?CancellationToken $cancellationToken = null): array {
+    private function executeTools(array $tools, array $toolCalls, bool $parallel, array $messages, RunContext $run, array $answers = []): array {
         $results = [];
+        $cancellationToken = $run->getCancellationToken();
         $overallStart = microtime(true);
 
         foreach ($toolCalls as $toolCall) {
@@ -1971,13 +2431,13 @@ abstract class AbstractClient implements ProviderInterface {
             $tool = $this->findTool($tools, $toolCall->getName());
             $toolCallId = $toolCall->getId();
 
-            $this->statusEmitter->emit(Status::TOOL_CALLING, [
+            $this->emitStatus($run, Status::TOOL_CALLING, [
                 'tool' => $toolCall->getName(),
                 'tool_call_id' => $toolCallId,
                 'arguments' => $toolCall->getArguments(),
             ]);
 
-            $this->statusEmitter->emit(Status::TOOL_EXECUTING, [
+            $this->emitStatus($run, Status::TOOL_EXECUTING, [
                 'tool' => $toolCall->getName(),
                 'tool_call_id' => $toolCallId,
             ]);
@@ -2005,13 +2465,37 @@ abstract class AbstractClient implements ProviderInterface {
                 $output = json_encode(['error' => $error]);
             } else {
                 try {
-                    // Propagate the outer run's token so cancelling it also
-                    // aborts the nested agent run.
-                    if ($tool instanceof AgentTool) {
-                        $tool->setCancellationToken($cancellationToken);
+                    // Tools that implement RunAwareToolInterface receive the run,
+                    // which carries the cancellation token and the nesting to
+                    // any nested agent run. The run is an argument, not state on
+                    // the tool, so one tool instance can run inside itself.
+                    if (array_key_exists($toolCallId, $answers)) {
+                        // A tool that cannot take the answer gets it as its result.
+                        $output = $tool instanceof InputAwareToolInterface
+                            ? $tool->executeWithAnswer($toolCall->getArguments(), $answers[$toolCallId], $run->withToolCall($toolCallId))
+                            : PendingInput::defaultResult($answers[$toolCallId]);
+                    } else {
+                        $output = $tool instanceof RunAwareToolInterface
+                            ? $tool->executeInRun($toolCall->getArguments(), $run->withToolCall($toolCallId))
+                            : $tool->execute($toolCall->getArguments());
                     }
 
-                    $output = $tool->execute($toolCall->getArguments());
+                    // Only the top-level run can pause (ADR-0066). A question inside
+                    // a nested run fails the call, so the agent's model can ask in
+                    // its answer instead.
+                    if ($output instanceof ToolResponse && $output->isInputRequest() && $run->getDepth() > 0) {
+                        $ok = false;
+                        $errorType = Status::TOOL_ERROR_INPUT_NOT_SUPPORTED;
+                        $error = "Tool '{$toolCall->getName()}' asked the user a question, but pausing inside an agent "
+                            .'is not supported yet. Ask the user in your answer instead.';
+                        $output = json_encode(['error' => $error]);
+
+                        $this->logDebug('Tool asked the user inside a nested run', [
+                            'tool' => $toolCall->getName(),
+                            'tool_call_id' => $toolCallId,
+                            'depth' => $run->getDepth(),
+                        ]);
+                    }
 
                     // Deterministic failure signal via ToolResponse::error().
                     if ($output instanceof ToolResponse && $output->isError()) {
@@ -2045,26 +2529,21 @@ abstract class AbstractClient implements ProviderInterface {
                         'exception_class' => $exceptionClass,
                         'error' => $error,
                     ]);
-                } finally {
-                    // Per-run state: never leave a (possibly cancelled) token
-                    // on a long-lived AgentTool.
-                    if ($tool instanceof AgentTool) {
-                        $tool->setCancellationToken(null);
-                    }
                 }
             }
 
             $duration = (int) ((microtime(true) - $start) * 1000);
+            $run->getTrace()->recordToolCall($toolCall->getName(), $ok);
 
             if ($ok) {
-                $this->statusEmitter->emit(Status::TOOL_COMPLETED, [
+                $this->emitStatus($run, Status::TOOL_COMPLETED, [
                     'tool' => $toolCall->getName(),
                     'tool_call_id' => $toolCallId,
                     'duration_ms' => $duration,
                     'ok' => true,
                     'multimodal' => !empty($parts),
                     'parts_count' => count($parts),
-                ]);
+                ] + ($output instanceof ToolResponse && $output->isInputRequest() ? ['needs_input' => true] : []));
             } else {
                 // Emit TOOL_FAILED for status-switching consumers; TOOL_COMPLETED
                 // is intentionally not emitted on failure. The `ok`/`error`/
@@ -2082,7 +2561,7 @@ abstract class AbstractClient implements ProviderInterface {
                     $context['exception_class'] = $exceptionClass;
                 }
 
-                $this->statusEmitter->emit(Status::TOOL_FAILED, $context);
+                $this->emitStatus($run, Status::TOOL_FAILED, $context);
             }
 
             $results[$toolCall->getId()] = [
@@ -2091,6 +2570,12 @@ abstract class AbstractClient implements ProviderInterface {
                 'parts' => $parts,
                 'duration_ms' => $duration,
                 'ok' => $ok,
+                // An error result is never final, so a failed tool cannot end the loop.
+                'final' => $output instanceof ToolResponse && $output->isFinal(),
+                // A question for the user pauses the loop (ADR-0066).
+                'input' => $output instanceof ToolResponse && $output->isInputRequest()
+                    ? new PendingInput($toolCallId, $toolCall->getName(), $toolCall->getArguments(), (string) $output->getQuestion(), $output->getInputOptions())
+                    : null,
             ];
         }
 
@@ -2563,6 +3048,601 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Returns the response that ends a tool loop, when every tool result of an
+     * iteration is final.
+     *
+     * @param array<string, array{name: string, output: string, final: bool}> $toolResults
+     *        The results of one iteration, from {@see executeTools()}. The loop only
+     *        executes tools when the model asked for at least one, so it is never empty.
+     * @param string $model The model of the response that asked for the tools.
+     *
+     * @return ChatResponse|null The response, with the final texts joined by a blank
+     *         line, or null when at least one result is not final.
+     */
+    private function finalToolResponse(array $toolResults, string $model): ?ChatResponse {
+        foreach ($toolResults as $result) {
+            if (!$result['final']) {
+                return null;
+            }
+        }
+
+        return new ChatResponse(
+            new Message(Role::ASSISTANT, implode("\n\n", array_column($toolResults, 'output'))),
+            $model,
+            null,
+            ChatResponse::FINISH_TOOL_FINAL
+        );
+    }
+
+    /**
+     * Reads a run limit option.
+     *
+     * @param array<string, mixed> $options The chat options.
+     * @param string $name The option name.
+     *
+     * @return int|null The limit, or null when the option is not set.
+     *
+     * @throws InvalidConfigException If the value is not a non-negative integer.
+     */
+    private function limitOption(array $options, string $name): ?int {
+        $value = $options[$name] ?? null;
+
+        if ($value === null) {
+            return null;
+        }
+
+        if (!is_int($value) || $value < 0) {
+            throw new InvalidConfigException("ChatOption '$name' must be a non-negative integer or null.", $name);
+        }
+
+        return $value;
+    }
+
+    /**
+     * Maps the error response of a streaming request to the provider's exception.
+     *
+     * @param HttpErrorResponseException $e The error raised by the HTTP client.
+     * @param string|null $model The model of the call.
+     *
+     * @return AiException The exception {@see handleErrorResponse()} raises for the
+     *         response, or a {@see ProviderException} if it raises none.
+     */
+    private function mapStreamingErrorResponse(HttpErrorResponseException $e, ?string $model): AiException {
+        try {
+            $this->raiseForChatResponse($e->getResponse(), $model);
+        } catch (AiException $mapped) {
+            return $mapped;
+        }
+
+        return new ProviderException(
+            $this->getName().' returned HTTP '.$e->getResponse()->getStatusCode().' to a streaming request.',
+            $e->getResponse()->getStatusCode(),
+            null,
+            $e
+        );
+    }
+
+    /**
+     * Returns the nested run results a response of the given run should carry.
+     *
+     * Only the top-level run reports them. A nested run leaves its results with
+     * the run that started it.
+     *
+     * @param RunContext $run The run that produced the response.
+     *
+     * @return RunResult[] The results, or an empty array for a nested run.
+     */
+    private function nestedRunsOf(RunContext $run): array {
+        return $run->getDepth() === 0 ? $run->getStats()->getResults() : [];
+    }
+
+    /**
+     * Removes a refused sampling hint from the options and logs a warning.
+     *
+     * @param array<string, mixed> $options The options of the call.
+     * @param string $hint The hint to remove.
+     * @param UnsupportedParameterException $refusal The refusal that names it.
+     * @param string|null $model The model of the call.
+     */
+    private function dropRefusedHint(array &$options, string $hint, UnsupportedParameterException $refusal, ?string $model): void {
+        $this->logWarning('Retrying without a refused sampling hint', [
+            'provider' => $this->getName(),
+            'model' => $model,
+            'option' => $hint,
+            'reason' => $refusal->getReason(),
+            'value' => $options[$hint],
+        ]);
+        unset($options[$hint]);
+    }
+
+    /**
+     * Returns the sampling hint a refusal allows the call to retry without.
+     *
+     * Only when the call set ChatOption::RETRY_WITHOUT_REFUSED_HINTS and has not
+     * retried yet, the refused option is a sampling hint, and the call sent it.
+     * For a conflict the last-named option is chosen, so one hint survives.
+     *
+     * @param UnsupportedParameterException $refusal The refusal.
+     * @param array<string, mixed> $options The options of the call.
+     * @param bool $retried Whether the call already retried.
+     *
+     * @return string|null The hint to drop, or null when the refusal must be thrown.
+     */
+    private function droppableHint(UnsupportedParameterException $refusal, array $options, bool $retried): ?string {
+        if ($retried || ($options[ChatOption::RETRY_WITHOUT_REFUSED_HINTS] ?? false) !== true) {
+            return null;
+        }
+
+        $parameters = $refusal->getParameters();
+        $hint = $refusal->getReason() === UnsupportedParameterException::REASON_CONFLICT
+            ? $parameters[count($parameters) - 1]
+            : $parameters[0];
+
+        if (!in_array($hint, self::SAMPLING_HINTS, true) || !array_key_exists($hint, $options)) {
+            return null;
+        }
+
+        return $hint;
+    }
+
+    /**
+     * Emits a status event of a run.
+     *
+     * The event is tagged with the run (see {@see RunContext::tag()}). It goes to
+     * the emitter of the top-level run, so a nested run's events reach the
+     * consumer of the whole request. A nested run on a client whose emitter is a
+     * different one also emits the untagged event to that emitter, as it did before
+     * runs existed.
+     *
+     * @param RunContext $run The run the event belongs to.
+     * @param string $status A {@see Status} constant.
+     * @param array<string, mixed> $context The event data.
+     */
+    private function emitStatus(RunContext $run, string $status, array $context = []): void {
+        $sink = $run->getEventSink() ?? $this->statusEmitter;
+
+        if ($run->getDepth() > 0 && $sink !== $this->statusEmitter) {
+            $this->statusEmitter->emit($status, $context);
+        }
+
+        $sink->emit($status, $run->tag($context));
+    }
+
+    /**
+     * Returns the state to pause with, when a tool of the iteration asked the user.
+     *
+     * The other tool calls of the iteration have run. Their results are kept, and
+     * the state holds the conversation up to the assistant turn that asked, the
+     * usage so far, and the counters and nested results of the run. A paused
+     * status lists the questions.
+     *
+     * @param array<string, array{name: string, output: string, parts: array, input: PendingInput|null}> $toolResults
+     *        The results of the iteration, from {@see executeTools()}.
+     * @param Message[] $messages The conversation, ending with the assistant turn that asked.
+     * @param int $iteration The current iteration.
+     * @param string|null $model The model of the call.
+     * @param RunContext $run The run.
+     * @param array<int, Usage|null> $requestUsages The usage of each request so far.
+     *
+     * @return PausedRun|null The state, or null when no tool asked.
+     */
+    private function pauseRun(array $toolResults, array $messages, int $iteration, ?string $model, RunContext $run, array $requestUsages): ?PausedRun {
+        $pending = [];
+        $completed = [];
+
+        foreach ($toolResults as $toolCallId => $result) {
+            if ($result['input'] !== null) {
+                $pending[] = $result['input'];
+            } else {
+                $completed[(string) $toolCallId] = new ToolResult((string) $toolCallId, $result['output'], $result['name'], $result['parts']);
+            }
+        }
+
+        if (count($pending) === 0) {
+            return null;
+        }
+
+        $this->emitStatus($run, Status::PAUSED, [
+            'pending_inputs' => array_map(fn (PendingInput $p): array => [
+                'tool_call_id' => $p->getToolCallId(),
+                'tool' => $p->getTool(),
+                'question' => $p->getQuestion(),
+                'options' => $p->getOptions(),
+            ], $pending),
+        ]);
+
+        return new PausedRun(
+            $run->getRunId(),
+            time(),
+            $this->getName(),
+            (string) $model,
+            $messages,
+            $completed,
+            $pending,
+            $iteration,
+            Usage::sum($requestUsages),
+            $run->getStats()->getResults(),
+            $run->getStats()->toArray()
+        );
+    }
+
+    /**
+     * Raises the provider's exception for an error response of a chat request.
+     *
+     * Same as {@see handleErrorResponse()}, but an {@see UnsupportedParameterException}
+     * also names the model of the call, which the provider's error does not.
+     *
+     * @param HttpResponse $response The response.
+     * @param string|null $model The model the request was sent to.
+     *
+     * @throws AiException The provider's exception, when the response is an error.
+     */
+    private function raiseForChatResponse(HttpResponse $response, ?string $model): void {
+        try {
+            $this->handleErrorResponse($response);
+        } catch (UnsupportedParameterException $e) {
+            throw $model !== null && $model !== '' && $e->getModel() === null ? $e->withModel($model) : $e;
+        }
+    }
+
+    /**
+     * Records what a parsed response cost on the trace of the run.
+     *
+     * @param RunContext $run The run the response belongs to.
+     * @param ChatResponse $response The parsed response of one request.
+     */
+    private function recordResponse(RunContext $run, ChatResponse $response): void {
+        $run->getTrace()->recordUsage($response->getUsage());
+        $run->getTrace()->recordCost($this->calculateCost($response->getModel(), $response->getUsage()));
+    }
+
+    /**
+     * Returns the context of the run that is starting.
+     *
+     * A context passed in {@see ChatOption::RUN_CONTEXT} belongs to a nested run
+     * started by a tool and is used as is, after its depth is checked against the
+     * limit of its tree. Otherwise this is a top-level run and a new root context
+     * is created with the run's cancellation token and the limits from
+     * {@see ChatOption::MAX_AGENT_DEPTH} and {@see ChatOption::MAX_AGENT_CALLS}.
+     *
+     * @param array<string, mixed> $options The chat options.
+     *
+     * @return RunContext The context of this run.
+     *
+     * @throws \WebFiori\Ai\Exception\RunLimitException If the given context is deeper than its tree allows.
+     * @throws InvalidConfigException If a limit option is not a non-negative integer.
+     */
+    private function resolveRunContext(array $options): RunContext {
+        $context = $options[ChatOption::RUN_CONTEXT] ?? null;
+
+        if ($context instanceof RunContext) {
+            // The limits of the tree were fixed by its top-level run. A nested run
+            // started with a context that is already too deep does not start.
+            $limit = $context->getDepth() > 0
+                ? $context->getStats()->findExceededLimit($context->getDepth())
+                : null;
+
+            if ($limit !== null) {
+                throw $limit->toException($context->getAgent());
+            }
+
+            return $context;
+        }
+
+        return RunContext::root(
+            $this->cancellationFrom($options),
+            new RunStats(
+                $this->limitOption($options, ChatOption::MAX_AGENT_DEPTH),
+                $this->limitOption($options, ChatOption::MAX_AGENT_CALLS)
+            ),
+            $this->statusEmitter
+        );
+    }
+
+    /**
+     * Returns the paused run a call resumes, after checking the resume options.
+     *
+     * @param Message[] $messages The messages of the call.
+     * @param array<string, mixed> $options The chat options.
+     *
+     * @return PausedRun|null The state, or null for a normal call.
+     *
+     * @throws InvalidConfigException If ChatOption::RESUME is not a state, an array
+     *         or null, an answer is given without a state, a state without an
+     *         answer, or a state together with messages.
+     * @throws ResumeStateException If an array state is not valid.
+     */
+    private function resolveResume(array $messages, array $options): ?PausedRun {
+        $state = $options[ChatOption::RESUME] ?? null;
+
+        if ($state === null) {
+            if (array_key_exists(ChatOption::RESUME_ANSWER, $options)) {
+                throw new InvalidConfigException(
+                    'ChatOption::RESUME_ANSWER needs ChatOption::RESUME, the paused run it answers.',
+                    ChatOption::RESUME_ANSWER
+                );
+            }
+
+            return null;
+        }
+
+        $signingKey = $options[ChatOption::RESUME_SIGNING_KEY] ?? null;
+
+        if ($signingKey !== null && !is_string($signingKey) && !is_array($signingKey)) {
+            throw new InvalidConfigException(
+                'ChatOption::RESUME_SIGNING_KEY must be a string of at least 32 bytes, or a list of them.',
+                ChatOption::RESUME_SIGNING_KEY
+            );
+        }
+
+        if (is_array($state)) {
+            $signed = array_key_exists('signature', $state);
+            $state = PausedRun::fromArray($state, $signingKey);
+
+            if ($signed && $signingKey === null) {
+                // Usually one server misses its key.
+                $this->logWarning('signed resume state accepted without verification', [
+                    'provider' => $this->getName(),
+                    'paused_run_id' => $state->getRunId(),
+                ]);
+            }
+        } elseif ($state instanceof PausedRun && $signingKey !== null) {
+            $state->requireVerified($signingKey);
+        }
+
+        if (!$state instanceof PausedRun) {
+            throw new InvalidConfigException(
+                'ChatOption::RESUME must be a PausedRun, the array of its toArray(), or null; got '.get_debug_type($state).'.',
+                ChatOption::RESUME
+            );
+        }
+
+        $this->checkStateAge($state, $options[ChatOption::RESUME_MAX_AGE] ?? null);
+
+        if (!array_key_exists(ChatOption::RESUME_ANSWER, $options)) {
+            throw new InvalidConfigException(
+                'Resuming a paused run needs the user\'s answer in ChatOption::RESUME_ANSWER.',
+                ChatOption::RESUME_ANSWER
+            );
+        }
+
+        if (count($messages) > 0) {
+            throw new InvalidConfigException(
+                'The paused run carries the conversation, so a call that resumes it must pass no messages.',
+                ChatOption::RESUME
+            );
+        }
+
+        return $state;
+    }
+
+    /**
+     * Checks the age of a paused run against ChatOption::RESUME_MAX_AGE.
+     *
+     * @param PausedRun $state The paused run.
+     * @param mixed $maxAge The option value, or null for no limit.
+     *
+     * @throws InvalidConfigException If the option is not a positive integer.
+     * @throws ResumeStateException If the state is older than the limit, or from the future.
+     */
+    private function checkStateAge(PausedRun $state, mixed $maxAge): void {
+        if ($maxAge === null) {
+            return;
+        }
+
+        if (!is_int($maxAge) || $maxAge < 1) {
+            throw new InvalidConfigException(
+                'ChatOption::RESUME_MAX_AGE must be a positive number of seconds.',
+                ChatOption::RESUME_MAX_AGE
+            );
+        }
+        $age = time() - $state->getCreatedAt();
+
+        if ($age > $maxAge || -$age > PausedRun::CLOCK_SKEW) {
+            throw new ResumeStateException(
+                ResumeStateException::REASON_EXPIRED,
+                $age > $maxAge
+                    ? "The paused run is $age seconds old, older than ChatOption::RESUME_MAX_AGE ($maxAge)."
+                    : 'The paused run was created '.(-$age).' seconds in the future.'
+            );
+        }
+    }
+
+    /**
+     * Checks that a paused run can be resumed with the options of the call.
+     *
+     * @param PausedRun $state The paused run.
+     * @param array<string, mixed> $options The chat options.
+     * @param ToolInterface[] $tools The tools of the call.
+     *
+     * @return array<string, string> The answers by tool call id, in the order of the questions.
+     *
+     * @throws InvalidConfigException If the tool loop is off, the call is part of
+     *         another run, or the answer is not a string or a map of strings.
+     * @throws ResumeStateException If an answer is missing or answers nothing, or
+     *         a tool that asked is not in the tools of the call.
+     */
+    private function checkResumable(PausedRun $state, array $options, array $tools): array {
+        if (!($options[ChatOption::AUTO_EXECUTE_TOOLS] ?? false) || count($tools) === 0) {
+            throw new InvalidConfigException(
+                'Resuming a paused run needs the tool loop: set ChatOption::AUTO_EXECUTE_TOOLS to true '
+                .'and pass the tools of the paused run in ChatOption::TOOLS.',
+                ChatOption::AUTO_EXECUTE_TOOLS
+            );
+        }
+
+        if (($options[ChatOption::RUN_CONTEXT] ?? null) !== null) {
+            throw new InvalidConfigException(
+                'A paused run is resumed as a top-level run, so ChatOption::RUN_CONTEXT cannot be set.',
+                ChatOption::RUN_CONTEXT
+            );
+        }
+
+        $pendingIds = array_map(fn (PendingInput $p): string => $p->getToolCallId(), $state->getPendingInputs());
+        $answers = $this->answersByToolCall($options[ChatOption::RESUME_ANSWER], $pendingIds);
+        $ordered = [];
+
+        foreach ($pendingIds as $id) {
+            if (!array_key_exists($id, $answers)) {
+                throw new ResumeStateException(
+                    ResumeStateException::REASON_MISSING_ANSWER,
+                    "No answer for tool call '$id' of the paused run."
+                );
+            }
+            $ordered[$id] = $answers[$id];
+            unset($answers[$id]);
+        }
+
+        foreach (array_keys($answers) as $id) {
+            throw new ResumeStateException(
+                ResumeStateException::REASON_UNKNOWN_ANSWER,
+                "Tool call '$id' did not ask a question in the paused run."
+            );
+        }
+
+        foreach ($state->getPendingInputs() as $pending) {
+            if ($this->findTool($tools, $pending->getTool()) === null) {
+                throw new ResumeStateException(
+                    ResumeStateException::REASON_TOOL_NOT_AVAILABLE,
+                    "Tool '{$pending->getTool()}' asked a question in the paused run, but it is not in ChatOption::TOOLS."
+                );
+            }
+        }
+
+        return $ordered;
+    }
+
+    /**
+     * Turns the answer option of a resuming call into a map from tool call id to answer.
+     *
+     * @param mixed $answer The value of ChatOption::RESUME_ANSWER.
+     * @param string[] $pendingIds The tool call ids of the questions.
+     *
+     * @return array<string, string> The answers.
+     *
+     * @throws InvalidConfigException If the answer is not a string or a map of strings.
+     * @throws ResumeStateException If a single string answers several questions.
+     */
+    private function answersByToolCall(mixed $answer, array $pendingIds): array {
+        if (is_string($answer)) {
+            if (count($pendingIds) !== 1) {
+                throw new ResumeStateException(
+                    ResumeStateException::REASON_MISSING_ANSWER,
+                    'One answer was given, but the paused run asks '.count($pendingIds).' questions ('
+                    .implode(', ', $pendingIds).'). Pass a map from tool call id to answer.'
+                );
+            }
+
+            return [$pendingIds[0] => $answer];
+        }
+
+        $invalid = new InvalidConfigException(
+            'ChatOption::RESUME_ANSWER must be a string, or a map from tool call id to a string answer.',
+            ChatOption::RESUME_ANSWER
+        );
+
+        if (!is_array($answer)) {
+            throw $invalid;
+        }
+        $answers = [];
+
+        foreach ($answer as $id => $text) {
+            if (!is_string($text)) {
+                throw $invalid;
+            }
+            $answers[(string) $id] = $text;
+        }
+
+        return $answers;
+    }
+
+    /**
+     * Returns the context of a resumed run, and reports the resume.
+     *
+     * The run is a new top-level run whose counters and limits are those of the run
+     * that paused, so a pause cannot reset ChatOption::MAX_AGENT_CALLS.
+     *
+     * @param PausedRun $state The paused run.
+     * @param array<string, string> $answers The answers by tool call id.
+     * @param string|null $model The model of the call.
+     * @param array<string, mixed> $options The chat options.
+     *
+     * @return RunContext The context.
+     */
+    private function resumeRunContext(PausedRun $state, array $answers, ?string $model, array $options): RunContext {
+        $run = RunContext::root(
+            $this->cancellationFrom($options),
+            RunStats::restore($state->getStats(), $state->getNestedRuns()),
+            $this->statusEmitter
+        );
+
+        if ($model !== $state->getModel()) {
+            $this->logWarning('Resuming a paused run with another model', [
+                'provider' => $this->getName(),
+                'paused_model' => $state->getModel(),
+                'model' => $model,
+            ]);
+        }
+
+        $this->emitStatus($run, Status::RESUMED, [
+            'paused_run_id' => $state->getRunId(),
+            'answered' => array_keys($answers),
+        ]);
+
+        return $run;
+    }
+
+    /**
+     * Returns the results of the iteration that paused, with the answers applied.
+     *
+     * The calls that asked are handled with their answers. The other calls keep the
+     * results they had when the run paused. The results are in the order of the calls.
+     *
+     * @param PausedRun $state The paused run.
+     * @param array<string, string> $answers The answers by tool call id.
+     * @param ToolInterface[] $tools The tools of the call.
+     * @param ToolCall[] $toolCalls The calls of the assistant turn that asked.
+     * @param bool $parallel Passed to {@see executeTools()}.
+     * @param Message[] $messages The conversation.
+     * @param RunContext $run The run.
+     *
+     * @return array<string, array<string, mixed>> The results, as {@see executeTools()} returns them.
+     */
+    private function resumedToolResults(PausedRun $state, array $answers, array $tools, array $toolCalls, bool $parallel, array $messages, RunContext $run): array {
+        $answered = $this->executeTools(
+            $tools,
+            array_values(array_filter($toolCalls, fn (ToolCall $call): bool => array_key_exists($call->getId(), $answers))),
+            $parallel,
+            $messages,
+            $run,
+            $answers
+        );
+        $completed = $state->getCompletedResults();
+        $results = [];
+
+        foreach ($toolCalls as $call) {
+            $id = $call->getId();
+
+            if (array_key_exists($id, $answered)) {
+                $results[$id] = $answered[$id];
+            } elseif (array_key_exists($id, $completed)) {
+                $result = $completed[$id];
+                $results[$id] = [
+                    'name' => $result->getName(),
+                    'output' => $result->getContent(),
+                    'parts' => $result->getParts(),
+                    'duration_ms' => 0,
+                    'ok' => true,
+                    'final' => false,
+                    'input' => null,
+                ];
+            }
+        }
+
+        return $results;
+    }
+
+    /**
      * Runs the non-streaming final synthesis pass (ADR-0059).
      *
      * Issues one request with tools removed so the model produces a text answer
@@ -2575,15 +3655,18 @@ abstract class AbstractClient implements ProviderInterface {
      * @param string $requestId The current request id (for observability).
      * @param CancellationToken|null $cancellationToken The request's token, if any.
      *
+     * @param bool $retried Whether the call already retried without a refused hint.
+     *        Set to true when this request retries.
+     *
      * @return ChatResponse The synthesized text response.
      */
-    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken): ChatResponse {
+    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run, bool &$retried): ChatResponse {
         $cancellationToken?->throwIfCancelled();
 
         $synthMessages = $this->synthesisMessages($messages, $options);
         $synthOptions = $this->synthesisOptions($options);
 
-        $this->statusEmitter->emit(Status::FINAL_SYNTHESIS, ['model' => $model]);
+        $this->emitStatus($run, Status::FINAL_SYNTHESIS, ['model' => $model]);
         $this->logInfo('Final synthesis pass (tool loop hit iteration cap)', [
             'provider' => $this->getName(),
             'model' => $model,
@@ -2596,10 +3679,19 @@ abstract class AbstractClient implements ProviderInterface {
 
         $request = $this->buildChatRequest($synthMessages, $synthOptions)
             ->withCancellationToken($cancellationToken);
-        $httpResponse = $this->sendRequest($request);
-        $this->handleErrorResponse($httpResponse);
+        [, $httpResponse] = $this->sendChatRequest(
+            $request,
+            fn (array $retryOptions): HttpRequest => $this->buildChatRequest($synthMessages, $retryOptions)
+                ->withCancellationToken($cancellationToken),
+            $synthOptions,
+            $model,
+            $run,
+            $retried
+        );
+        $response = $this->parseChatResponse($httpResponse);
+        $this->recordResponse($run, $response);
 
-        return $this->parseChatResponse($httpResponse);
+        return $response;
     }
 
     /**

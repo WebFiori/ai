@@ -935,6 +935,105 @@ class BedrockStrategyTest extends TestCase {
     // ==================== HELPERS ====================
 
     /**
+     * Issue #226: Converse sends a tool call without arguments as an object.
+     *
+     * @test
+     */
+    public function testConverseToolCallWithoutArgumentsIsSentAsAnObject() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'output' => ['message' => ['role' => 'assistant', 'content' => [['text' => 'none']]]],
+            'stopReason' => 'end_turn',
+            'usage' => ['inputTokens' => 1, 'outputTokens' => 1],
+        ])));
+        $provider = $this->createConverseProvider();
+        $provider->setHttpClient($client);
+
+        $provider->chat($this->historyWithToolCall([]));
+
+        $toolUse = json_decode($client->getLastRequest()->getBody())->messages[1]->content[0]->toolUse;
+        $this->assertSame('tc_1', $toolUse->toolUseId);
+        $this->assertInstanceOf(\stdClass::class, $toolUse->input, 'empty arguments must be a JSON object, not a list');
+        $this->assertSame([], get_object_vars($toolUse->input));
+    }
+
+    /**
+     * @test
+     */
+    public function testConverseToolCallArgumentsAreSentUnchanged() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'output' => ['message' => ['role' => 'assistant', 'content' => [['text' => 'ok']]]],
+            'stopReason' => 'end_turn',
+            'usage' => ['inputTokens' => 1, 'outputTokens' => 1],
+        ])));
+        $provider = $this->createConverseProvider();
+        $provider->setHttpClient($client);
+
+        $provider->chat($this->historyWithToolCall(['location' => 'NYC']));
+
+        $input = json_decode($client->getLastRequest()->getBody())->messages[1]->content[0]->toolUse->input;
+        $this->assertEquals((object) ['location' => 'NYC'], $input);
+    }
+
+    /**
+     * Issue #226: Invoke (Anthropic format) sends a tool call without arguments as an object.
+     *
+     * @test
+     */
+    public function testInvokeAnthropicToolCallWithoutArgumentsIsSentAsAnObject() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'content' => [['type' => 'text', 'text' => 'none']],
+            'stop_reason' => 'end_turn',
+            'usage' => ['input_tokens' => 1, 'output_tokens' => 1],
+        ])));
+        $provider = $this->createInvokeProvider();
+        $provider->setHttpClient($client);
+
+        $provider->chat($this->historyWithToolCall([]));
+
+        $toolUse = json_decode($client->getLastRequest()->getBody())->messages[1]->content[0];
+        $this->assertSame('tool_use', $toolUse->type);
+        $this->assertInstanceOf(\stdClass::class, $toolUse->input, 'empty arguments must be a JSON object, not a list');
+        $this->assertSame([], get_object_vars($toolUse->input));
+    }
+
+    /**
+     * @test
+     */
+    public function testInvokeAnthropicToolCallArgumentsAreSentUnchanged() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'content' => [['type' => 'text', 'text' => 'ok']],
+            'stop_reason' => 'end_turn',
+            'usage' => ['input_tokens' => 1, 'output_tokens' => 1],
+        ])));
+        $provider = $this->createInvokeProvider();
+        $provider->setHttpClient($client);
+
+        $provider->chat($this->historyWithToolCall(['location' => 'NYC']));
+
+        $input = json_decode($client->getLastRequest()->getBody())->messages[1]->content[0]->input;
+        $this->assertEquals((object) ['location' => 'NYC'], $input);
+    }
+
+    /**
+     * A conversation whose assistant turn called one tool with the given arguments.
+     *
+     * @param array<string, mixed> $arguments
+     *
+     * @return Message[]
+     */
+    private function historyWithToolCall(array $arguments): array {
+        return [
+            new Message('user', 'Show my invoices'),
+            new Message('assistant', '', [new ToolCall('tc_1', 'list_invoices', $arguments)]),
+            new Message('tool', '', [], new ToolResult('tc_1', '[]')),
+        ];
+    }
+
+    /**
      * Creates a Bedrock provider with Converse API method.
      */
     private function createConverseProvider(): BedrockClient {

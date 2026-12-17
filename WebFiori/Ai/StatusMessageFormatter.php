@@ -57,6 +57,10 @@ class StatusMessageFormatter {
         Status::TOOL_EXECUTING => 'Running {tool}...',
         Status::TOOL_COMPLETED => 'Finished {tool} in {duration_ms}ms.',
         Status::TOOL_FAILED => '{tool} failed after {duration_ms}ms: {error}',
+        Status::AGENT_STARTED => 'Asking {agent}...',
+        Status::AGENT_COMPLETED => '{agent} finished in {duration_ms}ms.',
+        Status::AGENT_FAILED => '{agent} failed after {duration_ms}ms: {error}',
+        Status::AGENT_LIMIT_REACHED => 'Skipped {agent}: the {limit} limit of {max} was reached.',
         Status::COMPLETED => 'Done in {duration_s} seconds.',
         Status::ERROR => 'Something went wrong: {error}',
     ];

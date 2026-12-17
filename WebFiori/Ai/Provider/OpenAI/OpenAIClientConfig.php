@@ -66,6 +66,9 @@ class OpenAIClientConfig extends ClientConfig {
      * @param string $imageModel Model for image generation.
      * @param int $timeout Request timeout in seconds.
      * @param int $connectTimeout Connection timeout in seconds.
+     * @param array<int, string>|array<string, string[]> $dropOptions Chat options
+     *        that must not be sent: a list for every model, or a map from model
+     *        name to a list. See {@see ClientConfig::__construct()}.
      */
     public function __construct(
         string $apiKey,
@@ -75,9 +78,10 @@ class OpenAIClientConfig extends ClientConfig {
         string $embeddingModel = 'text-embedding-3-small',
         string $imageModel = 'dall-e-3',
         int $timeout = 30,
-        int $connectTimeout = 10
+        int $connectTimeout = 10,
+        array $dropOptions = []
     ) {
-        parent::__construct($model, $timeout, $connectTimeout);
+        parent::__construct($model, $timeout, $connectTimeout, $dropOptions);
 
         $this->apiKey = $apiKey;
         $this->organization = $organization;

@@ -19,6 +19,15 @@ namespace WebFiori\Ai;
  * @author Ibrahim
  */
 final class Status {
+    // Agent runs started by an AgentTool. Emitted by the run that called the
+    // agent, with `agent`, `tool_call_id` and, on completion, `duration_ms`, `ok`
+    // and, on failure, `error`.
+    public const AGENT_COMPLETED = 'agent_completed';
+    public const AGENT_FAILED = 'agent_failed';
+    // An agent was not run because a limit of the run tree was reached. Carries
+    // `agent`, `tool_call_id`, `limit` (a RunLimit constant) and `max`.
+    public const AGENT_LIMIT_REACHED = 'agent_limit_reached';
+    public const AGENT_STARTED = 'agent_started';
     // Domain boundaries
     public const BOUNDARY_ALLOWED = 'boundary_allowed';
     public const BOUNDARY_REDIRECT = 'boundary_redirect';
@@ -28,8 +37,14 @@ final class Status {
     public const CANCELLED = 'cancelled';
     public const COMPLETED = 'completed';
     public const ERROR = 'error';
+    // A tool asked the user a question and the run paused (ADR-0066). Carries
+    // `pending_inputs`, a list of `tool_call_id`, `tool`, `question`, `options`.
+    public const PAUSED = 'paused';
     // Request lifecycle
     public const PREPARING = 'preparing';
+    // A paused run was resumed with the user's answers (ADR-0066). Carries
+    // `paused_run_id` and `answered`, the tool call ids that got an answer.
+    public const RESUMED = 'resumed';
     public const SENDING_REQUEST = 'sending_request';
     // Emitted before the final tools-off synthesis request issued when the tool
     // loop exits on its iteration cap with pending tool calls (ADR-0059).
@@ -44,7 +59,11 @@ final class Status {
     //   TOOL_ERROR_NOT_FOUND  → the requested tool was not registered.
     //   TOOL_ERROR_EXCEPTION  → the tool's execute() threw a Throwable.
     //   TOOL_ERROR_RETURNED   → the tool returned ToolResponse::error().
+    //   TOOL_ERROR_INPUT_NOT_SUPPORTED → the tool asked the user a question
+    //     (ToolResponse::needsInput()) inside a nested agent run, which cannot
+    //     pause yet (ADR-0066).
     public const TOOL_ERROR_EXCEPTION = 'exception';
+    public const TOOL_ERROR_INPUT_NOT_SUPPORTED = 'input_not_supported';
     public const TOOL_ERROR_NOT_FOUND = 'not_found';
     public const TOOL_ERROR_RETURNED = 'tool_error';
     public const TOOL_EXECUTING = 'tool_executing';

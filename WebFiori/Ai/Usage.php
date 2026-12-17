@@ -99,6 +99,37 @@ class Usage {
     }
 
     /**
+     * Adds up the usage of several requests.
+     *
+     * Entries that are null (requests that reported no usage) are skipped. All
+     * four counts are added, including cached and cache-write tokens.
+     *
+     * @param array<int, Usage|null> $usages The usage of each request.
+     *
+     * @return self|null The summed usage, or null when no request reported any.
+     */
+    public static function sum(array $usages): ?self {
+        $prompt = 0;
+        $completion = 0;
+        $cached = 0;
+        $cacheWrite = 0;
+        $reported = false;
+
+        foreach ($usages as $usage) {
+            if ($usage === null) {
+                continue;
+            }
+            $reported = true;
+            $prompt += $usage->getPromptTokens();
+            $completion += $usage->getCompletionTokens();
+            $cached += $usage->getCachedTokens();
+            $cacheWrite += $usage->getCacheWriteTokens();
+        }
+
+        return $reported ? new self($prompt, $completion, $cached, $cacheWrite) : null;
+    }
+
+    /**
      * Returns the number of prompt tokens served from the provider's cache.
      *
      * This is a subset of the prompt token count.

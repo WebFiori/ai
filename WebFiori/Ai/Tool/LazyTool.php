@@ -10,6 +10,9 @@
  */
 namespace WebFiori\Ai\Tool;
 
+use WebFiori\Ai\Run\PendingInput;
+use WebFiori\Ai\Run\RunContext;
+
 /**
  * A lazy-loading tool that defers instantiation until execution.
  *
@@ -34,7 +37,7 @@ namespace WebFiori\Ai\Tool;
  *
  * @author Ibrahim
  */
-class LazyTool implements ToolInterface {
+class LazyTool implements InputAwareToolInterface, RunAwareToolInterface {
     /**
      * Tool description.
      *
@@ -120,6 +123,50 @@ class LazyTool implements ToolInterface {
         }
 
         return '';
+    }
+
+    /**
+     * Executes the tool with the given arguments as part of a run.
+     *
+     * Forwards the run context to the wrapped tool when that tool implements
+     * {@see RunAwareToolInterface}. Otherwise it behaves like {@see execute()}.
+     *
+     * @param array<string, mixed> $arguments The arguments provided by the AI model.
+     * @param RunContext $run The run that called the tool.
+     *
+     * @return string|ToolResponse The result of the tool execution.
+     */
+    public function executeInRun(array $arguments, RunContext $run): string|ToolResponse {
+        $this->ensureInitialized();
+
+        if ($this->instance instanceof RunAwareToolInterface) {
+            return $this->instance->executeInRun($arguments, $run);
+        }
+
+        return $this->execute($arguments);
+    }
+
+    /**
+     * Handles the user's answer to a question the wrapped tool asked.
+     *
+     * Forwards to the wrapped tool when it implements
+     * {@see InputAwareToolInterface}. Otherwise the answer is the result, as for
+     * any tool that cannot handle its answer.
+     *
+     * @param array<string, mixed> $arguments The arguments of the tool call that asked.
+     * @param string $answer The user's answer.
+     * @param RunContext $run The run that resumed.
+     *
+     * @return string|ToolResponse The result of the call.
+     */
+    public function executeWithAnswer(array $arguments, string $answer, RunContext $run): string|ToolResponse {
+        $this->ensureInitialized();
+
+        if ($this->instance instanceof InputAwareToolInterface) {
+            return $this->instance->executeWithAnswer($arguments, $answer, $run);
+        }
+
+        return PendingInput::defaultResult($answer);
     }
 
     /**

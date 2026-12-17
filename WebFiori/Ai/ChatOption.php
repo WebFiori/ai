@@ -99,6 +99,26 @@ final class ChatOption {
     public const JSON_SCHEMA = 'json_schema';
 
     /**
+     * The maximum number of agent runs in one request, across all nesting levels.
+     *
+     * Read only by the top-level run. When it is reached, an AgentTool does not
+     * run its agent and returns an error result to the model instead, so the model
+     * can answer with what it has. Off (null) by default. See ADR-0064.
+     */
+    public const MAX_AGENT_CALLS = 'max_agent_calls';
+
+    /**
+     * The maximum nesting depth of runs in one request.
+     *
+     * 1 allows agents called by the top-level run but no agent inside an agent;
+     * 0 allows no nested run. Read only by the top-level run. An AgentTool that
+     * would go deeper returns an error result to the model. A nested chat() that
+     * a tool handler starts with a child context deeper than the limit throws a
+     * RunLimitException. Off (null) by default. See ADR-0064.
+     */
+    public const MAX_AGENT_DEPTH = 'max_agent_depth';
+
+    /**
      * Maximum number of tokens to generate in the response.
      */
     public const MAX_TOKENS = 'max_tokens';
@@ -152,6 +172,73 @@ final class ChatOption {
      * A unique identifier for the request, used in logging and metrics.
      */
     public const REQUEST_ID = 'request_id';
+
+    /**
+     * The state of a paused run to resume (ADR-0066).
+     *
+     * A {@see \WebFiori\Ai\Run\PausedRun}, or the array of its toArray(). The
+     * state carries the conversation, so the messages of the call must be empty.
+     * Needs {@see RESUME_ANSWER}, {@see AUTO_EXECUTE_TOOLS} and the tools of the
+     * paused run in {@see TOOLS}. `null` is a normal call, as if the option were
+     * absent. Anything else is an InvalidConfigException.
+     * {@see \WebFiori\Ai\Provider\AbstractClient::resume()} is the same call.
+     */
+    public const RESUME = 'resume';
+
+    /**
+     * The user's answer to a paused run (ADR-0066).
+     *
+     * A string when exactly one question is pending, or a map from tool call id to
+     * answer. Only allowed together with {@see RESUME}.
+     */
+    public const RESUME_ANSWER = 'resume_answer';
+
+    /**
+     * The longest time, in seconds, between a pause and its resume (ADR-0066).
+     *
+     * A positive integer. An older state, or one created more than
+     * {@see \WebFiori\Ai\Run\PausedRun::CLOCK_SKEW} seconds in the future, fails
+     * with a ResumeStateException (`expired`). No limit when absent.
+     */
+    public const RESUME_MAX_AGE = 'resume_max_age';
+
+    /**
+     * The key that verifies the signature of a stored paused run (ADR-0066).
+     *
+     * A string of at least 32 bytes, or a list of them when keys rotate: any key
+     * of the list verifies. An array in {@see RESUME} must have a signature that
+     * matches. A {@see \WebFiori\Ai\Run\PausedRun} in RESUME must have been read
+     * with a key. Sign with {@see \WebFiori\Ai\Run\PausedRun::toArray()}, which
+     * takes the same value and signs with the first key. The library never reads
+     * the key from the environment and never logs it.
+     */
+    public const RESUME_SIGNING_KEY = 'resume_signing_key';
+
+    /**
+     * Retry once without a sampling hint the model refused. Off by default.
+     *
+     * When true and a request fails with UnsupportedParameterException for one of
+     * `temperature`, `top_p`, `top_k`, `frequency_penalty` or `presence_penalty`
+     * that the call sent, the request is sent once more without it, and later
+     * requests of the call (tool-loop iterations, the final synthesis) do not send
+     * it either. For a conflict, only the last-named option is dropped. Other
+     * options are never dropped. There is at most one retry per call, and it logs
+     * a warning naming the model, the option, the reason and the value, so it can
+     * be added to the client config's dropOptions. See ADR-0065.
+     */
+    public const RETRY_WITHOUT_REFUSED_HINTS = 'retry_without_refused_hints';
+
+    /**
+     * The RunContext of the run this call belongs to.
+     *
+     * Pass it to a nested chat() or streamChat() call that is started from a
+     * tool, normally one derived with RunContext::child(), so the nested run is
+     * attributed to its parent. When absent, the call is a top-level run and
+     * creates its own root context. See ADR-0064.
+     *
+     * @see \WebFiori\Ai\Run\RunContext
+     */
+    public const RUN_CONTEXT = 'run_context';
 
     /**
      * Stop sequences that cause the model to stop generating.

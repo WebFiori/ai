@@ -19,6 +19,7 @@ use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\StreamingException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\HttpClientInterface;
 use WebFiori\Ai\Http\HttpRequest;
 use WebFiori\Ai\Http\HttpResponse;
@@ -402,6 +403,19 @@ class AnthropicFormatter implements ProviderFormatterInterface {
             );
         }
 
+        // A parameter the model refuses gets its own exception (ADR-0065).
+        $refused = UnsupportedParameterException::fromClaudeMessage(
+            (string) $errorMessage,
+            $status,
+            $errorType,
+            "Anthropic API error: {$errorMessage}",
+            'anthropic'
+        );
+
+        if ($refused !== null) {
+            throw $refused;
+        }
+
         throw new ProviderException(
             "Anthropic API error: {$errorMessage}",
             $status,
@@ -736,7 +750,9 @@ class AnthropicFormatter implements ProviderFormatterInterface {
                         'type' => 'tool_use',
                         'id' => $toolCall->getId(),
                         'name' => $toolCall->getName(),
-                        'input' => $toolCall->getArguments(),
+                        // The API requires an object. An empty PHP array would be encoded as
+                        // [] for a call without arguments, so cast it (#226).
+                        'input' => (object) $toolCall->getArguments(),
                     ];
                 }
 
