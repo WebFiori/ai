@@ -48,11 +48,11 @@ function billingAgent(bool $finalAnswer = false): AgentTool {
 
     $lookup = new Tool(
         'lookup_invoices',
-        'Returns the invoices of the customer for a month. Always call it before answering.',
-        // A required argument: Anthropic rejects a tool call whose input is an
-        // empty list, which is how a call without arguments is sent today (#226).
-        ['type' => 'object', 'properties' => ['month' => ['type' => 'string', 'description' => 'Month as YYYY-MM']], 'required' => ['month']],
-        fn (array $args): string => json_encode(['month' => $args['month'] ?? null, 'invoices' => [
+        'Returns the invoices of the customer. Always call it before answering.',
+        // No arguments on purpose: the follow-up request must send the call's
+        // input as an object, which Anthropic requires (#226).
+        ['type' => 'object', 'properties' => new stdClass()],
+        fn (): string => json_encode(['invoices' => [
             ['id' => 'INV-7', 'amount_usd' => 20, 'date' => '2026-12-01'],
             ['id' => 'INV-7', 'amount_usd' => 20, 'date' => '2026-12-01'],
         ]])
@@ -64,7 +64,7 @@ function billingAgent(bool $finalAnswer = false): AgentTool {
         provider: $client,
         profile: new AgentProfile(
             identity: 'You are a billing specialist.',
-            instructions: ['Always call lookup_invoices first, with month 2026-12.', 'Answer in one short sentence.'],
+            instructions: ['Always call lookup_invoices first.', 'Answer in one short sentence.'],
             tools: [$lookup],
         ),
         finalAnswer: $finalAnswer,

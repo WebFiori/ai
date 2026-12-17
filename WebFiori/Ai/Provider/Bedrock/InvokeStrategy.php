@@ -274,7 +274,9 @@ class InvokeStrategy implements InvocationStrategyInterface {
                         'type' => 'tool_use',
                         'id' => $toolCall->getId(),
                         'name' => $toolCall->getName(),
-                        'input' => $toolCall->getArguments(),
+                        // The API requires an object. An empty PHP array would be encoded as
+                        // [] for a call without arguments, so cast it (#226).
+                        'input' => (object) $toolCall->getArguments(),
                     ];
                 }
 
