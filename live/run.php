@@ -17,6 +17,7 @@
  *   fallback  — FallbackProvider only
  *   multiagent — multi-agent runs (Gemini parent, Anthropic agent)
  *   refusedparams — parameters a model refuses (Anthropic, Gemini)
+ *   suspendresume — suspend and resume the tool loop (Anthropic, Gemini)
  *
  * Examples:
  *   source keys/env.sh && php live/run.php
@@ -41,6 +42,7 @@ $suites = [
     'midlooptruncation' => 'live/19-google-midloop-truncation.php',
     'multiagent' => 'live/20-multi-agent-runs.php',
     'refusedparams' => 'live/21-refused-parameters.php',
+    'suspendresume' => 'live/22-suspend-resume.php',
 ];
 
 $rootDir = __DIR__.'/..';

@@ -166,4 +166,49 @@ class RunStats {
 
         return ++$this->agentCalls;
     }
+
+    /**
+     * Rebuilds the shared state of a run tree that paused, so its counters and
+     * limits carry over to the resumed run.
+     *
+     * Values of the wrong type fall back to their defaults.
+     *
+     * @param array<string, mixed> $data The data of {@see toArray()}.
+     * @param RunResult[] $results The results of the nested runs before the pause.
+     *
+     * @return self The restored state.
+     */
+    public static function restore(array $data, array $results): self {
+        $limit = fn (string $key): ?int => is_int($data[$key] ?? null) ? $data[$key] : null;
+        $stats = new self($limit('max_depth'), $limit('max_agent_calls'));
+        $stats->agentCalls = is_int($data['agent_calls'] ?? null) ? $data['agent_calls'] : 0;
+
+        foreach (is_array($data['calls_by_agent'] ?? null) ? $data['calls_by_agent'] : [] as $agent => $count) {
+            if (is_string($agent) && is_int($count)) {
+                $stats->callsByAgent[$agent] = $count;
+            }
+        }
+
+        foreach ($results as $result) {
+            $stats->addResult($result);
+        }
+
+        return $stats;
+    }
+
+    /**
+     * Returns the counters and limits as plain data, for a paused run.
+     *
+     * The results are not included: a paused run keeps them on its own.
+     *
+     * @return array{agent_calls: int, calls_by_agent: array<string, int>, max_depth: int|null, max_agent_calls: int|null} The data.
+     */
+    public function toArray(): array {
+        return [
+            'agent_calls' => $this->agentCalls,
+            'calls_by_agent' => $this->callsByAgent,
+            'max_depth' => $this->maxDepth,
+            'max_agent_calls' => $this->maxAgentCalls,
+        ];
+    }
 }

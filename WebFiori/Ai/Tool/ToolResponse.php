@@ -43,6 +43,12 @@ use WebFiori\Ai\ContentPart;
  */
 class ToolResponse {
     /**
+     * Allowed answers of an input request, for display.
+     *
+     * @var string[]
+     */
+    private array $inputOptions = [];
+    /**
      * Whether this response represents a tool execution failure.
      *
      * @var bool
@@ -60,6 +66,12 @@ class ToolResponse {
      * @var ContentPart[]
      */
     private array $parts;
+    /**
+     * The question of an input request, or null for any other response.
+     *
+     * @var string|null
+     */
+    private ?string $question = null;
 
     /**
      * The primary text content of the tool result.
@@ -139,12 +151,30 @@ class ToolResponse {
     }
 
     /**
+     * Returns the allowed answers of an input request.
+     *
+     * @return string[] The options, or an empty list.
+     */
+    public function getInputOptions(): array {
+        return $this->inputOptions;
+    }
+
+    /**
      * Returns the content parts carrying multimodal content.
      *
      * @return ContentPart[] The content parts, or empty array if text-only.
      */
     public function getParts(): array {
         return $this->parts;
+    }
+
+    /**
+     * Returns the question of an input request.
+     *
+     * @return string|null The question, or null when this is not an input request.
+     */
+    public function getQuestion(): ?string {
+        return $this->question;
     }
 
     /**
@@ -180,12 +210,66 @@ class ToolResponse {
     }
 
     /**
+     * Returns whether this response asks the user a question.
+     *
+     * @return bool True if created with {@see needsInput()}.
+     */
+    public function isInputRequest(): bool {
+        return $this->question !== null;
+    }
+
+    /**
      * Returns whether this response carries multimodal content.
      *
      * @return bool True if there are content parts beyond plain text.
      */
     public function isMultimodal(): bool {
         return !empty($this->parts);
+    }
+
+    /**
+     * Creates a ToolResponse that asks the user a question.
+     *
+     * The tool loop runs the other tool calls of the iteration, then pauses
+     * without asking the model again. The response of the call is paused and
+     * carries the state to resume it with the user's answer. A tool that has a
+     * side effect asks before it acts, and acts in
+     * {@see InputAwareToolInterface::executeWithAnswer()}. See ADR-0066.
+     *
+     * Only a top-level run pauses. Inside a nested agent run the call fails with
+     * an error result instead (error type
+     * {@see \WebFiori\Ai\Status::TOOL_ERROR_INPUT_NOT_SUPPORTED}), so the agent's
+     * model can ask in its answer.
+     *
+     * @param string $question The question shown to the user.
+     * @param string[] $options Allowed answers, for display. The library does not
+     *        enforce them; a tool that needs a valid answer checks it.
+     *
+     * @return self An input request.
+     *
+     * @throws \InvalidArgumentException If the question is empty or the options
+     *         are not a list of non-empty strings.
+     */
+    public static function needsInput(string $question, array $options = []): self {
+        if (trim($question) === '') {
+            throw new \InvalidArgumentException('needsInput() needs a question.');
+        }
+
+        if (!array_is_list($options)) {
+            throw new \InvalidArgumentException('The options of needsInput() must be a list.');
+        }
+
+        foreach ($options as $option) {
+            if (!is_string($option) || $option === '') {
+                throw new \InvalidArgumentException('The options of needsInput() must be non-empty strings.');
+            }
+        }
+
+        $response = new self($question);
+        $response->question = $question;
+        $response->inputOptions = $options;
+
+        return $response;
     }
 
     /**

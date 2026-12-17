@@ -10,6 +10,7 @@
  */
 namespace WebFiori\Ai\Tool;
 
+use WebFiori\Ai\Run\PendingInput;
 use WebFiori\Ai\Run\RunContext;
 
 /**
@@ -36,7 +37,7 @@ use WebFiori\Ai\Run\RunContext;
  *
  * @author Ibrahim
  */
-class LazyTool implements RunAwareToolInterface {
+class LazyTool implements InputAwareToolInterface, RunAwareToolInterface {
     /**
      * Tool description.
      *
@@ -143,6 +144,29 @@ class LazyTool implements RunAwareToolInterface {
         }
 
         return $this->execute($arguments);
+    }
+
+    /**
+     * Handles the user's answer to a question the wrapped tool asked.
+     *
+     * Forwards to the wrapped tool when it implements
+     * {@see InputAwareToolInterface}. Otherwise the answer is the result, as for
+     * any tool that cannot handle its answer.
+     *
+     * @param array<string, mixed> $arguments The arguments of the tool call that asked.
+     * @param string $answer The user's answer.
+     * @param RunContext $run The run that resumed.
+     *
+     * @return string|ToolResponse The result of the call.
+     */
+    public function executeWithAnswer(array $arguments, string $answer, RunContext $run): string|ToolResponse {
+        $this->ensureInitialized();
+
+        if ($this->instance instanceof InputAwareToolInterface) {
+            return $this->instance->executeWithAnswer($arguments, $answer, $run);
+        }
+
+        return PendingInput::defaultResult($answer);
     }
 
     /**
