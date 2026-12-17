@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.9.0](https://github.com/WebFiori/ai/compare/v1.8.0...v1.9.0) (2026-12-17)
+
+
+### Features
+
+* **agents:** let AgentTool choose its tools per run and wrap each run with hooks ([471a518](https://github.com/WebFiori/ai/commit/471a518815f1e34c676f6f9e48df3fd7953cc936))
+* **agents:** limit nesting depth and agent calls of one request ([0d17f05](https://github.com/WebFiori/ai/commit/0d17f05e5edd1598cd6d4c98a1f98dfbfe59fb12))
+* **agents:** multi-agent runs with RunContext: nested usage and cost, tagged events, limits and final answers ([11fe7d8](https://github.com/WebFiori/ai/commit/11fe7d831eb3c9a99fe58b81e00dba6554f60363))
+* **agents:** report agent runs that failed with the usage they already spent ([d089952](https://github.com/WebFiori/ai/commit/d0899528674d1a6739e3c4d61886155326c761c9))
+* **agents:** report nested agent runs to the top-level run ([0493d18](https://github.com/WebFiori/ai/commit/0493d18cfdcc928debcee9aead97a87520952d68))
+* **agents:** report the cost of nested agent runs and the total cost ([324c2f9](https://github.com/WebFiori/ai/commit/324c2f9f1fe737e5abcc38c0d6b8f1bc720078b1))
+* **config:** let the client config drop chat options for its model ([e6d1ae4](https://github.com/WebFiori/ai/commit/e6d1ae4aa2d8977d2af9f9590856af2e807694d3))
+* multi-agent runs, refused parameters, and suspend and resume of the tool loop ([63b88bb](https://github.com/WebFiori/ai/commit/63b88bbda30090501f141147c01fbb494b509791))
+* **provider:** handle parameters a model refuses, and report HTTP errors in streams ([647240b](https://github.com/WebFiori/ai/commit/647240bc13e77e242cf7e9e8f1b02756e9a68171))
+* **provider:** optionally retry once without a refused sampling hint ([833837d](https://github.com/WebFiori/ai/commit/833837d34d2a4e477a4cb5052e15f8defc28018e))
+* **provider:** throw UnsupportedParameterException when a model refuses a parameter ([00456ff](https://github.com/WebFiori/ai/commit/00456ffed63954b08c12ab6a75622f8f21868788))
+* **run:** add RunContext and RunAwareToolInterface for per-run state in tool loops ([8f99246](https://github.com/WebFiori/ai/commit/8f99246b8ded028c9f61611dac697e3cd6fcb131))
+* **status:** tag status events with their run and forward nested runs ([a6e8d91](https://github.com/WebFiori/ai/commit/a6e8d91d9dbf2ffe65059a27b242dc5d292d5c75))
+* **tools:** fail a question asked inside a nested agent run ([9914d88](https://github.com/WebFiori/ai/commit/9914d88cb37e3fabdcb61e3d017d4a6066bebcd3))
+* **tools:** let a tool end the tool loop with its result as the final answer ([7ea2fbb](https://github.com/WebFiori/ai/commit/7ea2fbb50309640fd1b552872d863a7c96cff070))
+* **tools:** let a tool pause the tool loop to ask the user a question ([a82ea87](https://github.com/WebFiori/ai/commit/a82ea87607a5c3478dbc9dde2cc2f4bfadf0b2bc))
+* **tools:** pause and resume the streaming tool loop ([9dfbe9a](https://github.com/WebFiori/ai/commit/9dfbe9a66e6f2542fbe5d3a034662328d41f45ff))
+* **tools:** resume a paused tool loop with the user's answers ([178d364](https://github.com/WebFiori/ai/commit/178d364f3c6ad439d43dbe48c2f58606759e8460))
+* **tools:** sign a stored paused run and limit its age ([3f3fdd6](https://github.com/WebFiori/ai/commit/3f3fdd615096d9d6475e115c98dc283e6a3a563b))
+* **tools:** suspend and resume the tool loop for user input ([580b112](https://github.com/WebFiori/ai/commit/580b112c83a971341ec5c9cf1139fee09f1ef58e))
+
+
+### Bug Fixes
+
+* **anthropic:** send a tool call without arguments as an empty object ([0e55b1a](https://github.com/WebFiori/ai/commit/0e55b1a0016d8d85cb348de771b798c3e784c322))
+* **anthropic:** send a tool call without arguments as an empty object ([b109fcd](https://github.com/WebFiori/ai/commit/b109fcd79b6bd0bffd52c66247062e640bfd5e2a)), refs [#226](https://github.com/WebFiori/ai/issues/226)
+* **provider:** report Claude's stop_sequences as the stop option in a refusal ([cb1b074](https://github.com/WebFiori/ai/commit/cb1b074214de7bc98ae07675dceb692a901674f9)), refs [#209](https://github.com/WebFiori/ai/issues/209)
+* **streaming:** report an HTTP error response to a streaming request ([8503188](https://github.com/WebFiori/ai/commit/85031884d0f69d3f21cb6e8b6c71667bf4c3fbd4)), refs [#231](https://github.com/WebFiori/ai/issues/231)
+* **usage:** sum usage over all requests of an auto-executed tool loop ([5e50bd8](https://github.com/WebFiori/ai/commit/5e50bd88becee1a4a7fec0de28bcc414ec6f3da2))
+* **usage:** sum usage over all requests of an auto-executed tool loop ([2af1cad](https://github.com/WebFiori/ai/commit/2af1cad2bc6379c3f0926753a713e9ad3b52f3b3)), refs [#216](https://github.com/WebFiori/ai/issues/216)
+
 ## [1.8.0](https://github.com/WebFiori/ai/compare/v1.7.0...v1.8.0) (2026-11-17)
 
 
