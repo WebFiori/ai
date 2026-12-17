@@ -19,6 +19,7 @@ use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\StreamingException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\HttpClientInterface;
 use WebFiori\Ai\Http\HttpRequest;
 use WebFiori\Ai\Http\HttpResponse;
@@ -400,6 +401,19 @@ class AnthropicFormatter implements ProviderFormatterInterface {
                 $status,
                 $errorType
             );
+        }
+
+        // A parameter the model refuses gets its own exception (ADR-0065).
+        $refused = UnsupportedParameterException::fromClaudeMessage(
+            (string) $errorMessage,
+            $status,
+            $errorType,
+            "Anthropic API error: {$errorMessage}",
+            'anthropic'
+        );
+
+        if ($refused !== null) {
+            throw $refused;
         }
 
         throw new ProviderException(

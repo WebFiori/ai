@@ -15,6 +15,7 @@ use WebFiori\Ai\Exception\AuthenticationException;
 use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpResponse;
 use WebFiori\Ai\ImageRequest;
@@ -455,6 +456,105 @@ class OpenAIClientTest extends TestCase {
         $this->assertEquals('tool', $body['messages'][2]['role']);
         $this->assertEquals('call_abc', $body['messages'][2]['tool_call_id']);
         $this->assertEquals('{"temp": 22}', $body['messages'][2]['content']);
+    }
+
+    /**
+     * Issue #209.
+     *
+     * @test
+     */
+    public function testUnsupportedParameterThrowsUnsupportedParameterException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['error' => [
+            'message' => "Unsupported value: 'temperature' does not support 0.5 with this model. Only the default (1) value is supported.",
+            'type' => 'invalid_request_error',
+            'param' => 'temperature',
+            'code' => 'unsupported_value',
+        ]])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')], ['temperature' => 0.5]);
+            $this->fail('expected UnsupportedParameterException');
+        } catch (UnsupportedParameterException $e) {
+            $this->assertSame(['temperature'], $e->getParameters());
+            $this->assertSame('unsupported_value', $e->getReason());
+            $this->assertSame('openai', $e->getProvider());
+            $this->assertSame('gpt-4o', $e->getModel());
+            $this->assertSame(400, $e->getStatusCode());
+            $this->assertStringContainsString('Only the default (1) value is supported', $e->getMessage());
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testOtherBadRequestsStayProviderException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['error' => ['message' => 'Bad model', 'type' => 'invalid_request_error', 'param' => 'model', 'code' => 'model_not_found']])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')]);
+            $this->fail('expected ProviderException');
+        } catch (ProviderException $e) {
+            $this->assertSame(ProviderException::class, get_class($e));
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testABadRequestThatIsNotJsonStaysProviderException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], '<html>Bad Request</html>'));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')]);
+            $this->fail('expected ProviderException');
+        } catch (ProviderException $e) {
+            $this->assertSame(ProviderException::class, get_class($e));
+            $this->assertSame(400, $e->getStatusCode());
+        }
+    }
+
+    /**
+     * The model is named on a refusal of a later tool-loop request and of the final synthesis.
+     *
+     * @test
+     */
+    public function testRefusalsLaterInTheToolLoopNameTheModel() {
+        $toolCall = new HttpResponse(200, [], json_encode(['model' => 'gpt-4o', 'choices' => [['message' => ['role' => 'assistant', 'content' => '', 'tool_calls' => [['id' => 'c1', 'type' => 'function', 'function' => ['name' => 'lookup', 'arguments' => '{}']]]], 'finish_reason' => 'tool_calls']]]));
+        $refusal = new HttpResponse(400, [], json_encode(['error' => ['message' => 'no', 'param' => 'top_p', 'code' => 'unsupported_parameter']]));
+        $tool = new \WebFiori\Ai\Tool\Tool('lookup', 'Lookup', ['type' => 'object', 'properties' => new \stdClass()], fn (): string => 'ok');
+
+        foreach (['loop' => [$toolCall, $refusal], 'synthesis' => [$toolCall, $toolCall, $refusal]] as $case => $responses) {
+            $client = new FakeHttpClient();
+
+            foreach ($responses as $response) {
+                $client->addResponse($response);
+            }
+            $provider = $this->createProvider();
+            $provider->setHttpClient($client);
+
+            try {
+                $provider->chat([new Message('user', 'Hi')], [
+                    'model' => 'gpt-5',
+                    'tools' => [$tool],
+                    'auto_execute_tools' => true,
+                    'max_tool_iterations' => 1,
+                    'final_synthesis_on_max_iterations' => true,
+                ]);
+                $this->fail("expected UnsupportedParameterException ($case)");
+            } catch (UnsupportedParameterException $e) {
+                $this->assertSame('gpt-5', $e->getModel(), $case);
+                $this->assertCount(count($responses), $client->getRequests(), $case);
+            }
+        }
     }
 
     /**

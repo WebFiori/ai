@@ -56,6 +56,9 @@ class AnthropicClientConfig extends ClientConfig {
      * @param string $anthropicVersion API version header value.
      * @param int $timeout Request timeout in seconds.
      * @param int $connectTimeout Connection timeout in seconds.
+     * @param array<int, string>|array<string, string[]> $dropOptions Chat options
+     *        that must not be sent: a list for every model, or a map from model
+     *        name to a list. See {@see ClientConfig::__construct()}.
      */
     public function __construct(
         string $apiKey,
@@ -64,9 +67,10 @@ class AnthropicClientConfig extends ClientConfig {
         string $baseUrl = 'https://api.anthropic.com',
         string $anthropicVersion = '2023-06-01',
         int $timeout = 30,
-        int $connectTimeout = 10
+        int $connectTimeout = 10,
+        array $dropOptions = []
     ) {
-        parent::__construct($model, $timeout, $connectTimeout);
+        parent::__construct($model, $timeout, $connectTimeout, $dropOptions);
 
         $this->apiKey = $apiKey;
         $this->maxTokens = $maxTokens;

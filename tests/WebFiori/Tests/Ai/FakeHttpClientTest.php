@@ -11,6 +11,7 @@
 namespace WebFiori\Tests\Ai;
 
 use PHPUnit\Framework\TestCase;
+use WebFiori\Ai\Exception\HttpErrorResponseException;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpRequest;
 use WebFiori\Ai\Http\HttpResponse;
@@ -137,5 +138,72 @@ class FakeHttpClientTest extends TestCase {
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('No streaming chunks queued');
         $client->sendStreaming($request, function (string $chunk) {});
+    }
+
+    /**
+     * @test
+     */
+    public function testStreamingErrorResponseIsThrownWithoutChunks() {
+        $client = new FakeHttpClient();
+        $response = new HttpResponse(400, ['retry-after' => '3'], '{"error":"no"}');
+        $client->addStreamingErrorResponse($response);
+        $chunks = [];
+
+        try {
+            $client->sendStreaming(new HttpRequest('POST', 'https://example.com'), function (string $chunk) use (&$chunks) {
+                $chunks[] = $chunk;
+            });
+            $this->fail('expected HttpErrorResponseException');
+        } catch (HttpErrorResponseException $e) {
+            $this->assertSame($response, $e->getResponse());
+            $this->assertSame(400, $e->getCode());
+            $this->assertSame('HTTP 400 error response to a streaming request.', $e->getMessage());
+            $this->assertSame([], $chunks);
+            $this->assertCount(1, $client->getRequests(), 'the request is still recorded');
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testStreamingErrorResponsesKeepTheirPlaceInTheQueue() {
+        $client = new FakeHttpClient();
+        $client->addStreamingChunks(['first']);
+        $client->addStreamingErrorResponse(new HttpResponse(500, [], 'broken'));
+        $client->addStreamingChunks(['third']);
+        $request = new HttpRequest('POST', 'https://example.com');
+        $received = [];
+
+        $client->sendStreaming($request, function (string $c) use (&$received) {
+            $received[] = $c;
+        });
+
+        try {
+            $client->sendStreaming($request, function (string $c) use (&$received) {
+                $received[] = $c;
+            });
+            $this->fail('expected HttpErrorResponseException');
+        } catch (HttpErrorResponseException $e) {
+            $this->assertSame(500, $e->getResponse()->getStatusCode());
+        }
+
+        $client->sendStreaming($request, function (string $c) use (&$received) {
+            $received[] = $c;
+        });
+
+        $this->assertSame(['first', 'third'], $received);
+    }
+
+    /**
+     * @test
+     */
+    public function testResetClearsQueuedStreamingErrorResponses() {
+        $client = new FakeHttpClient();
+        $client->addStreamingErrorResponse(new HttpResponse(400, [], 'x'));
+        $client->reset();
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('No streaming chunks queued');
+        $client->sendStreaming(new HttpRequest('POST', 'https://example.com'), function (string $chunk) {});
     }
 }

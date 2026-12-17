@@ -13,6 +13,7 @@ namespace WebFiori\Tests\Ai;
 use PHPUnit\Framework\TestCase;
 use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpResponse;
 use WebFiori\Ai\ImageRequest;
@@ -247,6 +248,46 @@ class BedrockClientTest extends TestCase {
      */
     public function testGetName() {
         $this->assertEquals('bedrock', $this->createProvider()->getName());
+    }
+
+    /**
+     * Issue #209: Bedrock passes Claude's message through.
+     *
+     * @test
+     */
+    public function testClaudeRefusalThroughBedrockThrowsUnsupportedParameterException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['message' => 'The model returned the following errors: `temperature` and `top_p` cannot both be specified for this model. Please use only one.'])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')], ['temperature' => 0.5, 'top_p' => 0.9]);
+            $this->fail('expected UnsupportedParameterException');
+        } catch (UnsupportedParameterException $e) {
+            $this->assertSame(['temperature', 'top_p'], $e->getParameters());
+            $this->assertSame('conflict', $e->getReason());
+            $this->assertSame('bedrock', $e->getProvider());
+            $this->assertNotNull($e->getModel());
+            $this->assertStringStartsWith('Bedrock API error: ', $e->getMessage());
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testOtherBedrockErrorsStayProviderException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['message' => 'Malformed input request'])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')]);
+            $this->fail('expected ProviderException');
+        } catch (\WebFiori\Ai\Exception\ProviderException $e) {
+            $this->assertSame(\WebFiori\Ai\Exception\ProviderException::class, get_class($e));
+        }
     }
 
     /**

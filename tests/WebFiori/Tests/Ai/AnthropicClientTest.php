@@ -16,6 +16,7 @@ use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\FakeHttpClient;
 use WebFiori\Ai\Http\HttpResponse;
 use WebFiori\Ai\ImageRequest;
@@ -343,6 +344,86 @@ class AnthropicClientTest extends TestCase {
 
         $input = json_decode($client->getLastRequest()->getBody())->messages[1]->content[0]->input;
         $this->assertEquals((object) ['location' => 'Paris', 'days' => 2], $input);
+    }
+
+    /**
+     * Issue #209: a refused parameter is reported as UnsupportedParameterException.
+     *
+     * @test
+     */
+    public function testRefusedParameterThrowsUnsupportedParameterException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['type' => 'error', 'error' => ['type' => 'invalid_request_error', 'message' => '`temperature` is deprecated for this model.']])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')], ['temperature' => 0.5, 'model' => 'claude-sonnet-5-5']);
+            $this->fail('expected UnsupportedParameterException');
+        } catch (UnsupportedParameterException $e) {
+            $this->assertSame(['temperature'], $e->getParameters());
+            $this->assertSame('unsupported', $e->getReason());
+            $this->assertSame('anthropic', $e->getProvider());
+            $this->assertSame('claude-sonnet-5-5', $e->getModel(), 'the model the call used');
+            $this->assertSame(400, $e->getStatusCode());
+            $this->assertSame('invalid_request_error', $e->getProviderErrorCode());
+            $this->assertSame('Anthropic API error: `temperature` is deprecated for this model.', $e->getMessage());
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testConflictingParametersThrowUnsupportedParameterException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['type' => 'error', 'error' => ['type' => 'invalid_request_error', 'message' => '`temperature` and `top_p` cannot both be specified for this model. Please use only one.']])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')], ['temperature' => 0.5, 'top_p' => 0.9]);
+            $this->fail('expected UnsupportedParameterException');
+        } catch (UnsupportedParameterException $e) {
+            $this->assertSame(['temperature', 'top_p'], $e->getParameters());
+            $this->assertSame('conflict', $e->getReason());
+            $this->assertSame('claude-sonnet-4-20250514', $e->getModel(), 'the default model of the client');
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testOtherInvalidRequestErrorsStayProviderException() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(400, [], json_encode(['type' => 'error', 'error' => ['type' => 'invalid_request_error', 'message' => 'max_tokens: Field required']])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->chat([new Message('user', 'Hi')]);
+            $this->fail('expected ProviderException');
+        } catch (ProviderException $e) {
+            $this->assertSame(ProviderException::class, get_class($e), 'an unrecognized error must not be classified');
+        }
+    }
+
+    /**
+     * @test
+     */
+    public function testRefusalInAStreamIsTheUnsupportedParameterException() {
+        $client = new FakeHttpClient();
+        $client->addStreamingErrorResponse(new HttpResponse(400, [], json_encode(['type' => 'error', 'error' => ['type' => 'invalid_request_error', 'message' => '`top_k` is deprecated for this model.']])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        try {
+            $provider->streamChat([new Message('user', 'Hi')], function () {
+            }, null, null, ['model' => 'claude-sonnet-5-5']);
+            $this->fail('expected UnsupportedParameterException');
+        } catch (UnsupportedParameterException $e) {
+            $this->assertSame(['top_k'], $e->getParameters());
+            $this->assertSame('claude-sonnet-5-5', $e->getModel());
+        }
     }
 
     /**

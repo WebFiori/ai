@@ -21,6 +21,7 @@ use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\StreamingException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\GeneratedImage;
 use WebFiori\Ai\HealthCheckResult;
 use WebFiori\Ai\Http\HttpRequest;
@@ -1780,6 +1781,13 @@ class GoogleClient extends AbstractClient {
                 $errorMessage,
                 $retryAfter !== null ? (int) $retryAfter : null
             );
+        }
+
+        // A value the model refuses gets its own exception (ADR-0065).
+        $refused = UnsupportedParameterException::fromGoogleError($errorMessage, $errorCode, $status);
+
+        if ($refused !== null) {
+            throw $refused;
         }
 
         throw new ProviderException($errorMessage, $status, $errorCode);

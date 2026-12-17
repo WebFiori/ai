@@ -28,8 +28,10 @@ use WebFiori\Ai\ContextUsage;
 use WebFiori\Ai\CostEstimate;
 use WebFiori\Ai\CostResult;
 use WebFiori\Ai\EmbeddingResponse;
+use WebFiori\Ai\Exception\AiException;
 use WebFiori\Ai\Exception\AuthenticationException;
 use WebFiori\Ai\Exception\ContextOverflowException;
+use WebFiori\Ai\Exception\HttpErrorResponseException;
 use WebFiori\Ai\Exception\HttpException;
 use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\OperationCancelledException;
@@ -37,6 +39,7 @@ use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\StreamingException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\CurlHttpClient;
 use WebFiori\Ai\Http\HttpClientInterface;
 use WebFiori\Ai\Http\HttpRequest;
@@ -86,6 +89,13 @@ use WebFiori\Ai\Usage;
  * @author Ibrahim
  */
 abstract class AbstractClient implements ProviderInterface {
+    /**
+     * Options that ChatOption::RETRY_WITHOUT_REFUSED_HINTS may drop. They tune the
+     * answer; options that change what the answer is are never dropped.
+     *
+     * @var string[]
+     */
+    private const SAMPLING_HINTS = ['frequency_penalty', 'presence_penalty', 'temperature', 'top_k', 'top_p'];
     /**
      * Cache implementation for storing responses.
      *
@@ -249,6 +259,9 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::MODEL] = $model;
         }
 
+        // Options the configuration says this model must not receive (ADR-0065).
+        $options = $this->applyDropOptions($options, $model);
+
         $startTime = microtime(true);
         $autoExecute = $options[ChatOption::AUTO_EXECUTE_TOOLS] ?? false;
         $temperature = $options[ChatOption::TEMPERATURE] ?? null;
@@ -269,6 +282,8 @@ abstract class AbstractClient implements ProviderInterface {
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
         $run = $this->resolveRunContext($options);
         $endedByTool = null;
+        // At most one retry without a refused sampling hint per call (ADR-0065).
+        $retried = false;
 
         // Resolve mid-loop (between-tool-iterations) truncation configuration
         // up front so misconfiguration fails fast, before any HTTP call.
@@ -382,9 +397,15 @@ abstract class AbstractClient implements ProviderInterface {
 
             $request = $this->buildChatRequest($messages, $options);
             $request = $request->withCancellationToken($this->cancellationFrom($options));
-            $httpResponse = $this->sendRequest($request);
-            $run->getTrace()->recordRequest();
-            $this->handleErrorResponse($httpResponse);
+            [$request, $httpResponse] = $this->sendChatRequest(
+                $request,
+                fn (array $retryOptions): HttpRequest => $this->buildChatRequest($messages, $retryOptions)
+                    ->withCancellationToken($this->cancellationFrom($retryOptions)),
+                $options,
+                $model,
+                $run,
+                $retried
+            );
             $response = $this->parseChatResponse($httpResponse);
             $this->recordResponse($run, $response);
             $requestUsages = [$response->getUsage()];
@@ -485,9 +506,15 @@ abstract class AbstractClient implements ProviderInterface {
                         'iteration' => $iteration,
                     ]);
 
-                    $httpResponse = $this->sendRequest($request);
-                    $run->getTrace()->recordRequest();
-                    $this->handleErrorResponse($httpResponse);
+                    [$request, $httpResponse] = $this->sendChatRequest(
+                        $request,
+                        fn (array $retryOptions): HttpRequest => $this->buildChatRequest($messages, $retryOptions)
+                            ->withCancellationToken($cancellationToken),
+                        $options,
+                        $model,
+                        $run,
+                        $retried
+                    );
                     $response = $this->parseChatResponse($httpResponse);
                     $this->recordResponse($run, $response);
                     $requestUsages[] = $response->getUsage();
@@ -503,7 +530,7 @@ abstract class AbstractClient implements ProviderInterface {
                     && $iteration >= $maxIterations
                     && $response->hasToolCalls()
                 ) {
-                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken, $run);
+                    $response = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken, $run, $retried);
                     $requestUsages[] = $response->getUsage();
                 }
 
@@ -1531,6 +1558,9 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::MODEL] = $model;
         }
 
+        // Options the configuration says this model must not receive (ADR-0065).
+        $options = $this->applyDropOptions($options, $model);
+
         $tools = $options[ChatOption::TOOLS] ?? [];
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
         $startTime = microtime(true);
@@ -1642,7 +1672,31 @@ abstract class AbstractClient implements ProviderInterface {
                     $wrappedOnError
                 );
             } else {
-                $this->doStreamChat($request, $wrappedOnToken, $wrappedOnComplete, $wrappedOnError);
+                $retried = false;
+                $this->sendStreamChatRequest(
+                    $request,
+                    fn (array $retryOptions): HttpRequest => $this->buildStreamChatRequest($messages, $retryOptions)
+                        ->withCancellationToken($this->cancellationFrom($retryOptions)),
+                    $options,
+                    $model,
+                    null,
+                    $retried,
+                    $wrappedOnToken,
+                    $wrappedOnComplete,
+                    $wrappedOnError
+                );
+            }
+        } catch (HttpErrorResponseException $e) {
+            // The provider answered with an error status. Map it like chat() does,
+            // so a refused request is not mistaken for an empty answer (#231).
+            $error = $this->mapStreamingErrorResponse($e, $model);
+
+            // onError's contract is a StreamingException, so the mapped error is
+            // its previous exception. Without onError the mapped error is thrown.
+            $wrappedOnError(new StreamingException($error->getMessage(), $error->getCode(), $error));
+
+            if ($onError === null) {
+                throw $error;
             }
         } catch (OperationCancelledException $e) {
             // On cancellation, surface the accumulated partial response via the
@@ -1719,6 +1773,8 @@ abstract class AbstractClient implements ProviderInterface {
         $cancellationToken = $this->cancellationFrom($options);
         $run = $this->resolveRunContext($options);
         $iteration = 0;
+        // At most one retry without a refused sampling hint per call (ADR-0065).
+        $retried = false;
 
         // Usage of the tool-call turns that came before the response handed to
         // the caller. The final response is added to it on completion, so the
@@ -1765,8 +1821,14 @@ abstract class AbstractClient implements ProviderInterface {
                 'iteration' => $iteration,
             ]);
 
-            $this->doStreamChat(
+            $this->sendStreamChatRequest(
                 $request,
+                fn (array $retryOptions): HttpRequest => $this->buildStreamChatRequest($messages, $retryOptions)
+                    ->withCancellationToken($cancellationToken),
+                $options,
+                $model,
+                $run,
+                $retried,
                 function (string $token) use (&$bufferedTokens): void {
                     $bufferedTokens[] = $token;
                 },
@@ -1797,7 +1859,7 @@ abstract class AbstractClient implements ProviderInterface {
             if ($iteration >= $maxIterations) {
                 if ($options[ChatOption::FINAL_SYNTHESIS_ON_MAX_ITERATIONS] ?? false) {
                     $earlierUsages[] = $turnResponse->getUsage();
-                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $run, $onToken, $onComplete, $onError);
+                    $this->streamFinalSynthesis($messages, $options, $model, $cancellationToken, $run, $retried, $onToken, $onComplete, $onError);
 
                     return;
                 }
@@ -1844,6 +1906,96 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Sends a chat request and raises its error, retrying once without a refused
+     * sampling hint when the call asks for it (ChatOption::RETRY_WITHOUT_REFUSED_HINTS).
+     *
+     * A dropped hint is removed from $options, so later requests of the call do
+     * not send it either.
+     *
+     * @param HttpRequest $request The request to send first.
+     * @param callable $rebuild Builds a whole request from options: function (array $options): HttpRequest.
+     * @param array<string, mixed> $options The options of the call.
+     * @param string|null $model The model of the call.
+     * @param RunContext $run The run, whose trace counts every request sent.
+     * @param bool $retried Whether the call already retried. Set to true when this request retries.
+     *
+     * @return array{0: HttpRequest, 1: HttpResponse} The request that was answered, and its response.
+     *
+     * @throws AiException The provider's error, when the request fails and is not retried.
+     */
+    private function sendChatRequest(HttpRequest $request, callable $rebuild, array &$options, ?string $model, RunContext $run, bool &$retried): array {
+        $httpResponse = $this->sendRequest($request);
+        $run->getTrace()->recordRequest();
+
+        try {
+            $this->raiseForChatResponse($httpResponse, $model);
+        } catch (UnsupportedParameterException $e) {
+            $hint = $this->droppableHint($e, $options, $retried);
+
+            if ($hint === null) {
+                throw $e;
+            }
+
+            $retried = true;
+            $this->dropRefusedHint($options, $hint, $e, $model);
+            $request = $rebuild($options);
+            $httpResponse = $this->sendRequest($request);
+            $run->getTrace()->recordRequest();
+            $this->raiseForChatResponse($httpResponse, $model);
+        }
+
+        return [$request, $httpResponse];
+    }
+
+    /**
+     * Streams a chat request, retrying once without a refused sampling hint when
+     * the call asks for it (ChatOption::RETRY_WITHOUT_REFUSED_HINTS).
+     *
+     * A refusal arrives before any token, so nothing is streamed twice. A dropped
+     * hint is removed from $options, so later turns of the call do not send it.
+     * Errors that are not retried are rethrown unchanged for streamChat() to report.
+     *
+     * @param HttpRequest $request The request to send first.
+     * @param callable $rebuild Builds a whole request from options: function (array $options): HttpRequest.
+     * @param array<string, mixed> $options The options of the call.
+     * @param string|null $model The model of the call.
+     * @param RunContext|null $run The run whose trace counts a refused request, if any.
+     * @param bool $retried Whether the call already retried. Set to true when this request retries.
+     * @param callable $onToken Per-token callback.
+     * @param callable $onComplete Completion callback.
+     * @param callable $onError Error callback.
+     *
+     * @throws HttpErrorResponseException When the request fails and is not retried.
+     */
+    private function sendStreamChatRequest(
+        HttpRequest $request,
+        callable $rebuild,
+        array &$options,
+        ?string $model,
+        ?RunContext $run,
+        bool &$retried,
+        callable $onToken,
+        callable $onComplete,
+        callable $onError
+    ): void {
+        try {
+            $this->doStreamChat($request, $onToken, $onComplete, $onError);
+        } catch (HttpErrorResponseException $e) {
+            $refusal = $this->mapStreamingErrorResponse($e, $model);
+            $hint = $refusal instanceof UnsupportedParameterException ? $this->droppableHint($refusal, $options, $retried) : null;
+
+            if ($hint === null) {
+                throw $e;
+            }
+
+            $run?->getTrace()->recordRequest();
+            $retried = true;
+            $this->dropRefusedHint($options, $hint, $refusal, $model);
+            $this->doStreamChat($rebuild($options), $onToken, $onComplete, $onError);
+        }
+    }
+
+    /**
      * Runs the streaming final synthesis pass (ADR-0059 streaming half).
      *
      * Issues one tools-off streaming turn so the model produces a text answer
@@ -1857,6 +2009,7 @@ abstract class AbstractClient implements ProviderInterface {
      * @param string|null $model The resolved model id.
      * @param CancellationToken|null $cancellationToken The request's token, if any.
      * @param RunContext $run The run the synthesis turn belongs to.
+     * @param bool $retried Whether the call already retried without a refused hint.
      * @param callable $onToken Per-token callback (already wrapped).
      * @param callable $onComplete Completion callback (already wrapped).
      * @param callable $onError Error callback (already wrapped).
@@ -1867,6 +2020,7 @@ abstract class AbstractClient implements ProviderInterface {
         ?string $model,
         ?CancellationToken $cancellationToken,
         RunContext $run,
+        bool &$retried,
         callable $onToken,
         callable $onComplete,
         callable $onError
@@ -1885,7 +2039,18 @@ abstract class AbstractClient implements ProviderInterface {
         $request = $this->buildStreamChatRequest($synthMessages, $synthOptions)
             ->withCancellationToken($cancellationToken);
 
-        $this->doStreamChat($request, $onToken, $onComplete, $onError);
+        $this->sendStreamChatRequest(
+            $request,
+            fn (array $retryOptions): HttpRequest => $this->buildStreamChatRequest($synthMessages, $retryOptions)
+                ->withCancellationToken($cancellationToken),
+            $synthOptions,
+            $model,
+            $run,
+            $retried,
+            $onToken,
+            $onComplete,
+            $onError
+        );
         $run->getTrace()->recordRequest();
     }
 
@@ -1925,6 +2090,39 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $truncated;
+    }
+
+    /**
+     * Removes the chat options the client configuration says the model must not receive.
+     *
+     * The options are removed once, before the first request is built, so every
+     * request of the call (tool-loop iterations and the final synthesis included)
+     * is sent without them. A debug line names the removed options.
+     *
+     * @param array<string, mixed> $options The chat options of the call.
+     * @param string|null $model The model the call uses, after aliases are resolved.
+     *
+     * @return array<string, mixed> The options without the dropped ones.
+     */
+    private function applyDropOptions(array $options, ?string $model): array {
+        $dropped = [];
+
+        foreach ($this->configObject->getDropOptionsFor((string) $model) as $option) {
+            if (array_key_exists($option, $options)) {
+                unset($options[$option]);
+                $dropped[] = $option;
+            }
+        }
+
+        if (count($dropped) > 0) {
+            $this->logDebug('Option dropped by config', [
+                'provider' => $this->getName(),
+                'model' => $model,
+                'options' => $dropped,
+            ]);
+        }
+
+        return $options;
     }
 
     /**
@@ -2701,6 +2899,30 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Maps the error response of a streaming request to the provider's exception.
+     *
+     * @param HttpErrorResponseException $e The error raised by the HTTP client.
+     * @param string|null $model The model of the call.
+     *
+     * @return AiException The exception {@see handleErrorResponse()} raises for the
+     *         response, or a {@see ProviderException} if it raises none.
+     */
+    private function mapStreamingErrorResponse(HttpErrorResponseException $e, ?string $model): AiException {
+        try {
+            $this->raiseForChatResponse($e->getResponse(), $model);
+        } catch (AiException $mapped) {
+            return $mapped;
+        }
+
+        return new ProviderException(
+            $this->getName().' returned HTTP '.$e->getResponse()->getStatusCode().' to a streaming request.',
+            $e->getResponse()->getStatusCode(),
+            null,
+            $e
+        );
+    }
+
+    /**
      * Returns the nested run results a response of the given run should carry.
      *
      * Only the top-level run reports them. A nested run leaves its results with
@@ -2712,6 +2934,55 @@ abstract class AbstractClient implements ProviderInterface {
      */
     private function nestedRunsOf(RunContext $run): array {
         return $run->getDepth() === 0 ? $run->getStats()->getResults() : [];
+    }
+
+    /**
+     * Removes a refused sampling hint from the options and logs a warning.
+     *
+     * @param array<string, mixed> $options The options of the call.
+     * @param string $hint The hint to remove.
+     * @param UnsupportedParameterException $refusal The refusal that names it.
+     * @param string|null $model The model of the call.
+     */
+    private function dropRefusedHint(array &$options, string $hint, UnsupportedParameterException $refusal, ?string $model): void {
+        $this->logWarning('Retrying without a refused sampling hint', [
+            'provider' => $this->getName(),
+            'model' => $model,
+            'option' => $hint,
+            'reason' => $refusal->getReason(),
+            'value' => $options[$hint],
+        ]);
+        unset($options[$hint]);
+    }
+
+    /**
+     * Returns the sampling hint a refusal allows the call to retry without.
+     *
+     * Only when the call set ChatOption::RETRY_WITHOUT_REFUSED_HINTS and has not
+     * retried yet, the refused option is a sampling hint, and the call sent it.
+     * For a conflict the last-named option is chosen, so one hint survives.
+     *
+     * @param UnsupportedParameterException $refusal The refusal.
+     * @param array<string, mixed> $options The options of the call.
+     * @param bool $retried Whether the call already retried.
+     *
+     * @return string|null The hint to drop, or null when the refusal must be thrown.
+     */
+    private function droppableHint(UnsupportedParameterException $refusal, array $options, bool $retried): ?string {
+        if ($retried || ($options[ChatOption::RETRY_WITHOUT_REFUSED_HINTS] ?? false) !== true) {
+            return null;
+        }
+
+        $parameters = $refusal->getParameters();
+        $hint = $refusal->getReason() === UnsupportedParameterException::REASON_CONFLICT
+            ? $parameters[count($parameters) - 1]
+            : $parameters[0];
+
+        if (!in_array($hint, self::SAMPLING_HINTS, true) || !array_key_exists($hint, $options)) {
+            return null;
+        }
+
+        return $hint;
     }
 
     /**
@@ -2735,6 +3006,25 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         $sink->emit($status, $run->tag($context));
+    }
+
+    /**
+     * Raises the provider's exception for an error response of a chat request.
+     *
+     * Same as {@see handleErrorResponse()}, but an {@see UnsupportedParameterException}
+     * also names the model of the call, which the provider's error does not.
+     *
+     * @param HttpResponse $response The response.
+     * @param string|null $model The model the request was sent to.
+     *
+     * @throws AiException The provider's exception, when the response is an error.
+     */
+    private function raiseForChatResponse(HttpResponse $response, ?string $model): void {
+        try {
+            $this->handleErrorResponse($response);
+        } catch (UnsupportedParameterException $e) {
+            throw $model !== null && $model !== '' && $e->getModel() === null ? $e->withModel($model) : $e;
+        }
     }
 
     /**
@@ -2804,9 +3094,12 @@ abstract class AbstractClient implements ProviderInterface {
      * @param string $requestId The current request id (for observability).
      * @param CancellationToken|null $cancellationToken The request's token, if any.
      *
+     * @param bool $retried Whether the call already retried without a refused hint.
+     *        Set to true when this request retries.
+     *
      * @return ChatResponse The synthesized text response.
      */
-    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run): ChatResponse {
+    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run, bool &$retried): ChatResponse {
         $cancellationToken?->throwIfCancelled();
 
         $synthMessages = $this->synthesisMessages($messages, $options);
@@ -2825,9 +3118,15 @@ abstract class AbstractClient implements ProviderInterface {
 
         $request = $this->buildChatRequest($synthMessages, $synthOptions)
             ->withCancellationToken($cancellationToken);
-        $httpResponse = $this->sendRequest($request);
-        $run->getTrace()->recordRequest();
-        $this->handleErrorResponse($httpResponse);
+        [, $httpResponse] = $this->sendChatRequest(
+            $request,
+            fn (array $retryOptions): HttpRequest => $this->buildChatRequest($synthMessages, $retryOptions)
+                ->withCancellationToken($cancellationToken),
+            $synthOptions,
+            $model,
+            $run,
+            $retried
+        );
         $response = $this->parseChatResponse($httpResponse);
         $this->recordResponse($run, $response);
 
