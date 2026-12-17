@@ -174,6 +174,20 @@ final class ChatOption {
     public const REQUEST_ID = 'request_id';
 
     /**
+     * Retry once without a sampling hint the model refused. Off by default.
+     *
+     * When true and a request fails with UnsupportedParameterException for one of
+     * `temperature`, `top_p`, `top_k`, `frequency_penalty` or `presence_penalty`
+     * that the call sent, the request is sent once more without it, and later
+     * requests of the call (tool-loop iterations, the final synthesis) do not send
+     * it either. For a conflict, only the last-named option is dropped. Other
+     * options are never dropped. There is at most one retry per call, and it logs
+     * a warning naming the model, the option, the reason and the value, so it can
+     * be added to the client config's dropOptions. See ADR-0065.
+     */
+    public const RETRY_WITHOUT_REFUSED_HINTS = 'retry_without_refused_hints';
+
+    /**
      * The RunContext of the run this call belongs to.
      *
      * Pass it to a nested chat() or streamChat() call that is started from a
