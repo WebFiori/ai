@@ -20,6 +20,7 @@ use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\HealthCheckResult;
 use WebFiori\Ai\Http\CurlHttpClient;
 use WebFiori\Ai\Http\HttpClientInterface;
@@ -377,6 +378,13 @@ class BedrockClient extends AbstractClient {
 
         if ($status === 429) {
             throw new RateLimitException("Bedrock rate limit exceeded: $message");
+        }
+
+        // Claude on Bedrock passes its message through (ADR-0065).
+        $refused = UnsupportedParameterException::fromClaudeMessage((string) $message, $status, null, "Bedrock API error: $message", 'bedrock');
+
+        if ($refused !== null) {
+            throw $refused;
         }
 
         throw new ProviderException("Bedrock API error: $message", $status);

@@ -39,6 +39,7 @@ use WebFiori\Ai\Exception\ProviderException;
 use WebFiori\Ai\Exception\RateLimitException;
 use WebFiori\Ai\Exception\StreamingException;
 use WebFiori\Ai\Exception\UnsupportedFeatureException;
+use WebFiori\Ai\Exception\UnsupportedParameterException;
 use WebFiori\Ai\Http\CurlHttpClient;
 use WebFiori\Ai\Http\HttpClientInterface;
 use WebFiori\Ai\Http\HttpRequest;
@@ -386,7 +387,7 @@ abstract class AbstractClient implements ProviderInterface {
             $request = $request->withCancellationToken($this->cancellationFrom($options));
             $httpResponse = $this->sendRequest($request);
             $run->getTrace()->recordRequest();
-            $this->handleErrorResponse($httpResponse);
+            $this->raiseForChatResponse($httpResponse, $model);
             $response = $this->parseChatResponse($httpResponse);
             $this->recordResponse($run, $response);
             $requestUsages = [$response->getUsage()];
@@ -489,7 +490,7 @@ abstract class AbstractClient implements ProviderInterface {
 
                     $httpResponse = $this->sendRequest($request);
                     $run->getTrace()->recordRequest();
-                    $this->handleErrorResponse($httpResponse);
+                    $this->raiseForChatResponse($httpResponse, $model);
                     $response = $this->parseChatResponse($httpResponse);
                     $this->recordResponse($run, $response);
                     $requestUsages[] = $response->getUsage();
@@ -1649,7 +1650,7 @@ abstract class AbstractClient implements ProviderInterface {
         } catch (HttpErrorResponseException $e) {
             // The provider answered with an error status. Map it like chat() does,
             // so a refused request is not mistaken for an empty answer (#231).
-            $error = $this->mapStreamingErrorResponse($e);
+            $error = $this->mapStreamingErrorResponse($e, $model);
 
             // onError's contract is a StreamingException, so the mapped error is
             // its previous exception. Without onError the mapped error is thrown.
@@ -2718,13 +2719,14 @@ abstract class AbstractClient implements ProviderInterface {
      * Maps the error response of a streaming request to the provider's exception.
      *
      * @param HttpErrorResponseException $e The error raised by the HTTP client.
+     * @param string|null $model The model of the call.
      *
      * @return AiException The exception {@see handleErrorResponse()} raises for the
      *         response, or a {@see ProviderException} if it raises none.
      */
-    private function mapStreamingErrorResponse(HttpErrorResponseException $e): AiException {
+    private function mapStreamingErrorResponse(HttpErrorResponseException $e, ?string $model): AiException {
         try {
-            $this->handleErrorResponse($e->getResponse());
+            $this->raiseForChatResponse($e->getResponse(), $model);
         } catch (AiException $mapped) {
             return $mapped;
         }
@@ -2772,6 +2774,25 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         $sink->emit($status, $run->tag($context));
+    }
+
+    /**
+     * Raises the provider's exception for an error response of a chat request.
+     *
+     * Same as {@see handleErrorResponse()}, but an {@see UnsupportedParameterException}
+     * also names the model of the call, which the provider's error does not.
+     *
+     * @param HttpResponse $response The response.
+     * @param string|null $model The model the request was sent to.
+     *
+     * @throws AiException The provider's exception, when the response is an error.
+     */
+    private function raiseForChatResponse(HttpResponse $response, ?string $model): void {
+        try {
+            $this->handleErrorResponse($response);
+        } catch (UnsupportedParameterException $e) {
+            throw $model !== null && $model !== '' && $e->getModel() === null ? $e->withModel($model) : $e;
+        }
     }
 
     /**
@@ -2864,7 +2885,7 @@ abstract class AbstractClient implements ProviderInterface {
             ->withCancellationToken($cancellationToken);
         $httpResponse = $this->sendRequest($request);
         $run->getTrace()->recordRequest();
-        $this->handleErrorResponse($httpResponse);
+        $this->raiseForChatResponse($httpResponse, $model);
         $response = $this->parseChatResponse($httpResponse);
         $this->recordResponse($run, $response);
 
