@@ -3282,8 +3282,28 @@ abstract class AbstractClient implements ProviderInterface {
             return null;
         }
 
+        $signingKey = $options[ChatOption::RESUME_SIGNING_KEY] ?? null;
+
+        if ($signingKey !== null && !is_string($signingKey) && !is_array($signingKey)) {
+            throw new InvalidConfigException(
+                'ChatOption::RESUME_SIGNING_KEY must be a string of at least 32 bytes, or a list of them.',
+                ChatOption::RESUME_SIGNING_KEY
+            );
+        }
+
         if (is_array($state)) {
-            $state = PausedRun::fromArray($state);
+            $signed = array_key_exists('signature', $state);
+            $state = PausedRun::fromArray($state, $signingKey);
+
+            if ($signed && $signingKey === null) {
+                // Usually one server misses its key.
+                $this->logWarning('signed resume state accepted without verification', [
+                    'provider' => $this->getName(),
+                    'paused_run_id' => $state->getRunId(),
+                ]);
+            }
+        } elseif ($state instanceof PausedRun && $signingKey !== null) {
+            $state->requireVerified($signingKey);
         }
 
         if (!$state instanceof PausedRun) {
@@ -3292,6 +3312,8 @@ abstract class AbstractClient implements ProviderInterface {
                 ChatOption::RESUME
             );
         }
+
+        $this->checkStateAge($state, $options[ChatOption::RESUME_MAX_AGE] ?? null);
 
         if (!array_key_exists(ChatOption::RESUME_ANSWER, $options)) {
             throw new InvalidConfigException(
@@ -3308,6 +3330,38 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $state;
+    }
+
+    /**
+     * Checks the age of a paused run against ChatOption::RESUME_MAX_AGE.
+     *
+     * @param PausedRun $state The paused run.
+     * @param mixed $maxAge The option value, or null for no limit.
+     *
+     * @throws InvalidConfigException If the option is not a positive integer.
+     * @throws ResumeStateException If the state is older than the limit, or from the future.
+     */
+    private function checkStateAge(PausedRun $state, mixed $maxAge): void {
+        if ($maxAge === null) {
+            return;
+        }
+
+        if (!is_int($maxAge) || $maxAge < 1) {
+            throw new InvalidConfigException(
+                'ChatOption::RESUME_MAX_AGE must be a positive number of seconds.',
+                ChatOption::RESUME_MAX_AGE
+            );
+        }
+        $age = time() - $state->getCreatedAt();
+
+        if ($age > $maxAge || -$age > PausedRun::CLOCK_SKEW) {
+            throw new ResumeStateException(
+                ResumeStateException::REASON_EXPIRED,
+                $age > $maxAge
+                    ? "The paused run is $age seconds old, older than ChatOption::RESUME_MAX_AGE ($maxAge)."
+                    : 'The paused run was created '.(-$age).' seconds in the future.'
+            );
+        }
     }
 
     /**

@@ -111,7 +111,7 @@ class PauseTest extends TestCase {
         $restored = ChatResponse::fromArray(json_decode(json_encode($response->toArray()), true));
 
         $this->assertTrue($restored->isPaused());
-        $this->assertEquals($response->getPausedRun(), $restored->getPausedRun());
+        $this->assertEquals($response->getPausedRun()->toArray(), $restored->getPausedRun()->toArray());
         $this->assertNull(ChatResponse::fromArray((new ChatResponse(new Message('assistant', 'x'), 'm'))->toArray())->getPausedRun());
     }
 
@@ -166,14 +166,15 @@ class PauseTest extends TestCase {
 
         $this->assertSame(1, $data['version']);
         $this->assertArrayNotHasKey('signature', $data);
-        $this->assertEquals($paused, $restored);
+        $this->assertEquals($paused->toArray(), $restored->toArray());
+        $this->assertFalse($restored->isVerified(), 'read without a key');
         $this->assertSame($paused->toArray(), $restored->toArray());
     }
 
     public function testPausedRunWithoutUsageOrNestedRunsRoundTrips(): void {
         $paused = new PausedRun('r1', 100, 'openai', 'm', [new Message('user', 'x')], [], [new PendingInput('c1', 't', [], 'Q?', [])], 1, null, [], ['agent_calls' => 0, 'calls_by_agent' => [], 'max_depth' => null, 'max_agent_calls' => null]);
 
-        $this->assertEquals($paused, PausedRun::fromArray($paused->toArray()));
+        $this->assertEquals($paused->toArray(), PausedRun::fromArray($paused->toArray())->toArray());
         $this->assertNull(PausedRun::fromArray($paused->toArray())->getUsage());
     }
 

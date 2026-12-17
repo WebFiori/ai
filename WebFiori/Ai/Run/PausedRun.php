@@ -10,6 +10,8 @@
  */
 namespace WebFiori\Ai\Run;
 
+use WebFiori\Ai\ChatOption;
+use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\ResumeStateException;
 use WebFiori\Ai\Message;
 use WebFiori\Ai\Tool\ToolResult;
@@ -21,15 +23,33 @@ use WebFiori\Ai\Usage;
  * It is a value: the library never stores it. The application keeps
  * {@see toArray()} wherever it keeps sessions and resumes the run later with the
  * answers. The state is sent back to the model as is, so it must be stored where
- * only the application can change it. See ADR-0066.
+ * only the application can change it, or signed: {@see toArray()} with a key adds
+ * an HMAC-SHA256 signature that {@see fromArray()} with the key verifies. See
+ * ADR-0066.
  *
  * @author Ibrahim
  */
 final class PausedRun {
     /**
+     * Seconds a state's creation time may be ahead of this server's clock before
+     * {@see ChatOption::RESUME_MAX_AGE} rejects it, for servers whose clocks differ.
+     */
+    public const CLOCK_SKEW = 60;
+
+    /**
+     * The shortest signing key, in bytes.
+     */
+    public const MIN_KEY_LENGTH = 32;
+
+    /**
      * The format version written by {@see toArray()}.
      */
     public const VERSION = 1;
+
+    /**
+     * The prefix of a signature.
+     */
+    private const SIGNATURE_PREFIX = 'hmac-sha256:';
 
     /**
      * Results of the tool calls of the paused iteration that did not ask.
@@ -108,6 +128,14 @@ final class PausedRun {
     private ?Usage $usage;
 
     /**
+     * Whether the state can be trusted: created by the library, or read from an
+     * array whose signature was verified.
+     *
+     * @var bool
+     */
+    private bool $verified = true;
+
+    /**
      * Creates a paused run.
      *
      * @param string $runId The id of the run that paused.
@@ -157,13 +185,21 @@ final class PausedRun {
     /**
      * Reconstructs a paused run from its array form.
      *
+     * With a key, the signature of the data must match it, or one of the keys of
+     * a list, so a state changed where it was stored is rejected. Without a key, no
+     * signature is checked, and the state is not verified ({@see isVerified()}).
+     *
      * @param array<string, mixed> $data The data from {@see toArray()}.
+     * @param string|string[]|null $signingKey The key, or a list of keys when keys
+     *        rotate. Each key has at least {@see MIN_KEY_LENGTH} bytes.
      *
      * @return self The paused run.
      *
-     * @throws ResumeStateException If the data is not a paused run of a supported version.
+     * @throws ResumeStateException If the data is not a paused run of a supported
+     *         version, or its signature is missing or does not match.
+     * @throws InvalidConfigException If a key is shorter than 32 bytes or not a string.
      */
-    public static function fromArray(array $data): self {
+    public static function fromArray(array $data, string|array|null $signingKey = null): self {
         $version = $data['version'] ?? null;
 
         if ($version !== self::VERSION) {
@@ -172,6 +208,10 @@ final class PausedRun {
             }
 
             throw new ResumeStateException(ResumeStateException::REASON_INVALID_FORMAT, 'The data is not a paused run: it has no format version.');
+        }
+
+        if ($signingKey !== null) {
+            self::verifySignature($data, self::signingKeys($signingKey));
         }
 
         self::requireType($data, 'run_id', 'string');
@@ -207,7 +247,7 @@ final class PausedRun {
             $completed[(string) $id] = ToolResult::fromArray($result);
         }
 
-        return new self(
+        $state = new self(
             $data['run_id'],
             $data['created_at'],
             $data['provider'],
@@ -220,6 +260,9 @@ final class PausedRun {
             array_map(fn (array $r): RunResult => RunResult::fromArray($r), $items($data['nested_runs'], 'nested_runs')),
             $data['stats']
         );
+        $state->verified = $signingKey !== null;
+
+        return $state;
     }
 
     /**
@@ -324,12 +367,58 @@ final class PausedRun {
     }
 
     /**
+     * Returns whether the state can be trusted.
+     *
+     * True for a state the library created, and for one read by {@see fromArray()}
+     * with a key that verified its signature. False for one read without a key.
+     *
+     * @return bool Whether the state is verified.
+     */
+    public function isVerified(): bool {
+        return $this->verified;
+    }
+
+    /**
+     * Checks that this state can be resumed under a signing key.
+     *
+     * Used when a resuming call sets {@see ChatOption::RESUME_SIGNING_KEY} and
+     * passes a PausedRun instead of the stored array: a state read without a key
+     * was never verified, so it is rejected.
+     *
+     * @param string|string[] $signingKey The key, or a list of keys.
+     *
+     * @throws ResumeStateException If the state was read from an array without a key.
+     * @throws InvalidConfigException If a key is shorter than 32 bytes or not a string.
+     */
+    public function requireVerified(string|array $signingKey): void {
+        self::signingKeys($signingKey);
+
+        if (!$this->verified) {
+            throw new ResumeStateException(
+                ResumeStateException::REASON_MISSING_SIGNATURE,
+                'The paused run was read without a signing key, so its signature was not checked. '
+                .'Pass the stored array in ChatOption::RESUME, or read it with PausedRun::fromArray($data, $key).'
+            );
+        }
+    }
+
+    /**
      * Returns the array form of this paused run.
      *
+     * With a key, the array gets a `signature` field: an HMAC-SHA256 of the
+     * canonical JSON of every other field (keys sorted, slashes and Unicode not
+     * escaped). The key is never part of the array.
+     *
+     * @param string|string[]|null $signingKey The key, or a list of keys when keys
+     *        rotate: the first one signs. Each key has at least
+     *        {@see MIN_KEY_LENGTH} bytes.
+     *
      * @return array<string, mixed> JSON-safe data.
+     *
+     * @throws InvalidConfigException If a key is shorter than 32 bytes or not a string.
      */
-    public function toArray(): array {
-        return [
+    public function toArray(string|array|null $signingKey = null): array {
+        $data = [
             'version' => self::VERSION,
             'run_id' => $this->runId,
             'created_at' => $this->createdAt,
@@ -343,6 +432,31 @@ final class PausedRun {
             'nested_runs' => array_map(fn (RunResult $r): array => $r->toArray(), $this->nestedRuns),
             'stats' => $this->stats,
         ];
+
+        if ($signingKey !== null) {
+            $data['signature'] = self::sign($data, self::signingKeys($signingKey)[0]);
+        }
+
+        return $data;
+    }
+
+    /**
+     * Returns the canonical JSON of the data, without its signature.
+     *
+     * The data goes through JSON once first, so a state stored as JSON and read
+     * back gives the same text as the state it came from.
+     *
+     * @param array<string, mixed> $data The data.
+     *
+     * @return string The JSON.
+     */
+    private static function canonicalJson(array $data): string {
+        unset($data['signature']);
+
+        return json_encode(
+            self::sortKeys(json_decode(json_encode($data, JSON_THROW_ON_ERROR), true)),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+        );
     }
 
     /**
@@ -366,5 +480,91 @@ final class PausedRun {
         if (!$valid) {
             throw new ResumeStateException(ResumeStateException::REASON_INVALID_FORMAT, "The paused run has no valid '$key'.");
         }
+    }
+
+    /**
+     * Returns the signature of the data under one key.
+     *
+     * @param array<string, mixed> $data The data.
+     * @param string $key The key.
+     *
+     * @return string The signature, with its prefix.
+     */
+    private static function sign(array $data, string $key): string {
+        return self::SIGNATURE_PREFIX.hash_hmac('sha256', self::canonicalJson($data), $key);
+    }
+
+    /**
+     * Returns the keys of a key option, after checking them.
+     *
+     * @param string|array $signingKey A key, or a list of keys.
+     *
+     * @return string[] The keys, at least one.
+     *
+     * @throws InvalidConfigException If there is no key, or a key is shorter than 32 bytes or not a string.
+     */
+    private static function signingKeys(string|array $signingKey): array {
+        $keys = is_string($signingKey) ? [$signingKey] : array_values($signingKey);
+        $valid = count($keys) > 0;
+
+        foreach ($keys as $key) {
+            $valid = $valid && is_string($key) && strlen($key) >= self::MIN_KEY_LENGTH;
+        }
+
+        if (!$valid) {
+            throw new InvalidConfigException(
+                'A resume signing key must be a string of at least '.self::MIN_KEY_LENGTH.' bytes, or a non-empty list of them.',
+                ChatOption::RESUME_SIGNING_KEY
+            );
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Sorts the keys of every object in the data, keeping the order of lists.
+     *
+     * @param mixed $value The data.
+     *
+     * @return mixed The sorted data.
+     */
+    private static function sortKeys(mixed $value): mixed {
+        if (!is_array($value)) {
+            return $value;
+        }
+
+        if (!array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+
+        return array_map(fn ($item) => self::sortKeys($item), $value);
+    }
+
+    /**
+     * Checks that the signature of the data matches one of the keys.
+     *
+     * @param array<string, mixed> $data The data.
+     * @param string[] $keys The keys.
+     *
+     * @throws ResumeStateException If the data has no signature, or it matches no key.
+     */
+    private static function verifySignature(array $data, array $keys): void {
+        if (!array_key_exists('signature', $data)) {
+            throw new ResumeStateException(
+                ResumeStateException::REASON_MISSING_SIGNATURE,
+                'The paused run has no signature, but a signing key was given.'
+            );
+        }
+
+        foreach ($keys as $key) {
+            if (is_string($data['signature']) && hash_equals(self::sign($data, $key), $data['signature'])) {
+                return;
+            }
+        }
+
+        throw new ResumeStateException(
+            ResumeStateException::REASON_BAD_SIGNATURE,
+            'The signature of the paused run matches no signing key: the state was changed, or signed with another key.'
+        );
     }
 }

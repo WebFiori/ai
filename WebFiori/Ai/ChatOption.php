@@ -194,6 +194,27 @@ final class ChatOption {
     public const RESUME_ANSWER = 'resume_answer';
 
     /**
+     * The longest time, in seconds, between a pause and its resume (ADR-0066).
+     *
+     * A positive integer. An older state, or one created more than
+     * {@see \WebFiori\Ai\Run\PausedRun::CLOCK_SKEW} seconds in the future, fails
+     * with a ResumeStateException (`expired`). No limit when absent.
+     */
+    public const RESUME_MAX_AGE = 'resume_max_age';
+
+    /**
+     * The key that verifies the signature of a stored paused run (ADR-0066).
+     *
+     * A string of at least 32 bytes, or a list of them when keys rotate: any key
+     * of the list verifies. An array in {@see RESUME} must have a signature that
+     * matches. A {@see \WebFiori\Ai\Run\PausedRun} in RESUME must have been read
+     * with a key. Sign with {@see \WebFiori\Ai\Run\PausedRun::toArray()}, which
+     * takes the same value and signs with the first key. The library never reads
+     * the key from the environment and never logs it.
+     */
+    public const RESUME_SIGNING_KEY = 'resume_signing_key';
+
+    /**
      * Retry once without a sampling hint the model refused. Off by default.
      *
      * When true and a request fails with UnsupportedParameterException for one of
