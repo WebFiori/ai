@@ -10,6 +10,8 @@
  */
 namespace WebFiori\Ai\Http;
 
+use WebFiori\Ai\Exception\HttpErrorResponseException;
+
 use WebFiori\Ai\Exception\OperationCancelledException;
 
 /**
@@ -38,7 +40,10 @@ class FakeHttpClient implements HttpClientInterface {
     /**
      * Queue of streaming chunks to emit for successive streaming calls.
      *
-     * @var string[][]
+     * Each entry is a list of chunks, or an error response that
+     * {@see sendStreaming()} throws as an {@see HttpErrorResponseException}.
+     *
+     * @var array<int, string[]|HttpResponse>
      */
     private array $streamingQueue = [];
 
@@ -85,6 +90,24 @@ class FakeHttpClient implements HttpClientInterface {
      */
     public function addStreamingChunks(array $chunks): self {
         $this->streamingQueue[] = $chunks;
+
+        return $this;
+    }
+
+    /**
+     * Adds an error response to the streaming queue.
+     *
+     * The next call to {@see sendStreaming()} that reaches this entry emits no
+     * chunks and throws an {@see HttpErrorResponseException} with the response,
+     * as {@see CurlHttpClient} does when a server answers a streaming request
+     * with an error status.
+     *
+     * @param HttpResponse $response The error response (status 400 or higher).
+     *
+     * @return self Returns the instance for method chaining.
+     */
+    public function addStreamingErrorResponse(HttpResponse $response): self {
+        $this->streamingQueue[] = $response;
 
         return $this;
     }
@@ -182,6 +205,10 @@ class FakeHttpClient implements HttpClientInterface {
         }
 
         $chunks = array_shift($this->streamingQueue);
+
+        if ($chunks instanceof HttpResponse) {
+            throw new HttpErrorResponseException($chunks);
+        }
         $token = $request->getCancellationToken();
 
         foreach ($chunks as $chunk) {

@@ -11,6 +11,7 @@
 namespace WebFiori\Ai\Http;
 
 use WebFiori\Ai\Cancellation\CancellationToken;
+use WebFiori\Ai\Exception\HttpErrorResponseException;
 use WebFiori\Ai\Exception\HttpException;
 use WebFiori\Ai\Exception\OperationCancelledException;
 use WebFiori\Ai\Exception\StreamingException;
@@ -258,20 +259,45 @@ class CurlHttpClient implements HttpClientInterface {
      * @param callable $onChunk Callback invoked for each chunk of data received.
      *        The callback signature is: function(string $chunk): void
      *
+     * When the server answers with an error status (400 or higher), the body is
+     * not passed to the callback. It is kept, and an
+     * {@see HttpErrorResponseException} with the whole response is thrown when
+     * the transfer ends.
+     *
      * @throws HttpException If the request fails due to a transport error.
      * @throws StreamingException If an error occurs during stream processing.
+     * @throws HttpErrorResponseException If the server answers with an error status.
      */
     public function sendStreaming(HttpRequest $request, callable $onChunk): void {
         $ch = $this->createCurlHandle($request);
         $streamError = null;
         $token = $request->getCancellationToken();
+        $responseHeaders = [];
+        $errorBody = '';
 
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
-        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use ($onChunk, &$streamError, $token)
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, function ($ch, $headerLine) use (&$responseHeaders)
+        {
+            $parts = explode(':', $headerLine, 2);
+
+            if (count($parts) === 2) {
+                $responseHeaders[trim($parts[0])] = trim($parts[1]);
+            }
+
+            return strlen($headerLine);
+        });
+        curl_setopt($ch, CURLOPT_WRITEFUNCTION, function ($ch, $data) use ($onChunk, &$streamError, $token, &$errorBody)
         {
             // Abort promptly if the request was cancelled (existing abort rail).
             if ($token !== null && $token->isCancelled()) {
                 return 0;
+            }
+
+            // An error response is not a stream: keep its body for the exception.
+            if (curl_getinfo($ch, CURLINFO_RESPONSE_CODE) >= 400) {
+                $errorBody .= $data;
+
+                return strlen($data);
             }
 
             try {
@@ -324,7 +350,12 @@ class CurlHttpClient implements HttpClientInterface {
             );
         }
 
+        $statusCode = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         unset($ch);
+
+        if ($statusCode >= 400) {
+            throw new HttpErrorResponseException(new HttpResponse($statusCode, $responseHeaders, $errorBody));
+        }
     }
 
     /**

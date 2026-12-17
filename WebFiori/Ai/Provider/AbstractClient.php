@@ -28,8 +28,10 @@ use WebFiori\Ai\ContextUsage;
 use WebFiori\Ai\CostEstimate;
 use WebFiori\Ai\CostResult;
 use WebFiori\Ai\EmbeddingResponse;
+use WebFiori\Ai\Exception\AiException;
 use WebFiori\Ai\Exception\AuthenticationException;
 use WebFiori\Ai\Exception\ContextOverflowException;
+use WebFiori\Ai\Exception\HttpErrorResponseException;
 use WebFiori\Ai\Exception\HttpException;
 use WebFiori\Ai\Exception\InvalidConfigException;
 use WebFiori\Ai\Exception\OperationCancelledException;
@@ -1644,6 +1646,18 @@ abstract class AbstractClient implements ProviderInterface {
             } else {
                 $this->doStreamChat($request, $wrappedOnToken, $wrappedOnComplete, $wrappedOnError);
             }
+        } catch (HttpErrorResponseException $e) {
+            // The provider answered with an error status. Map it like chat() does,
+            // so a refused request is not mistaken for an empty answer (#231).
+            $error = $this->mapStreamingErrorResponse($e);
+
+            // onError's contract is a StreamingException, so the mapped error is
+            // its previous exception. Without onError the mapped error is thrown.
+            $wrappedOnError(new StreamingException($error->getMessage(), $error->getCode(), $error));
+
+            if ($onError === null) {
+                throw $error;
+            }
         } catch (OperationCancelledException $e) {
             // On cancellation, surface the accumulated partial response via the
             // ON_CANCEL callback instead of onComplete/onError.
@@ -2698,6 +2712,29 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $value;
+    }
+
+    /**
+     * Maps the error response of a streaming request to the provider's exception.
+     *
+     * @param HttpErrorResponseException $e The error raised by the HTTP client.
+     *
+     * @return AiException The exception {@see handleErrorResponse()} raises for the
+     *         response, or a {@see ProviderException} if it raises none.
+     */
+    private function mapStreamingErrorResponse(HttpErrorResponseException $e): AiException {
+        try {
+            $this->handleErrorResponse($e->getResponse());
+        } catch (AiException $mapped) {
+            return $mapped;
+        }
+
+        return new ProviderException(
+            $this->getName().' returned HTTP '.$e->getResponse()->getStatusCode().' to a streaming request.',
+            $e->getResponse()->getStatusCode(),
+            null,
+            $e
+        );
     }
 
     /**
