@@ -272,6 +272,80 @@ class AnthropicClientTest extends TestCase {
     }
 
     /**
+     * Issue #226: a tool call without arguments must be sent back as an object.
+     *
+     * @test
+     */
+    public function testToolCallWithoutArgumentsIsSentBackAsAnObject() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'id' => 'msg_1',
+            'type' => 'message',
+            'role' => 'assistant',
+            'model' => 'claude-haiku-4-5',
+            'content' => [['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'list_invoices', 'input' => new \stdClass()]],
+            'stop_reason' => 'tool_use',
+            'usage' => ['input_tokens' => 10, 'output_tokens' => 5],
+        ])));
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'id' => 'msg_2',
+            'type' => 'message',
+            'role' => 'assistant',
+            'model' => 'claude-haiku-4-5',
+            'content' => [['type' => 'text', 'text' => 'You have no invoices.']],
+            'stop_reason' => 'end_turn',
+            'usage' => ['input_tokens' => 20, 'output_tokens' => 5],
+        ])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+        $called = 0;
+        $tool = new Tool('list_invoices', 'Lists invoices', ['type' => 'object', 'properties' => new \stdClass()], function (array $args) use (&$called): string
+        {
+            $called++;
+
+            return '[]';
+        });
+
+        $response = $provider->chat(
+            [new Message('user', 'Show my invoices')],
+            ['tools' => [$tool], 'auto_execute_tools' => true]
+        );
+
+        $this->assertSame(1, $called);
+        $this->assertSame('You have no invoices.', $response->getMessage()->getContent());
+        $toolUse = json_decode($client->getRequests()[1]->getBody())->messages[1]->content[0];
+        $this->assertSame('tool_use', $toolUse->type);
+        $this->assertSame('toolu_1', $toolUse->id);
+        $this->assertInstanceOf(\stdClass::class, $toolUse->input, 'empty arguments must be a JSON object, not a list');
+        $this->assertSame([], get_object_vars($toolUse->input));
+    }
+
+    /**
+     * Arguments that are present keep their keys and values.
+     *
+     * @test
+     */
+    public function testToolCallArgumentsAreSentBackUnchanged() {
+        $client = new FakeHttpClient();
+        $client->addResponse(new HttpResponse(200, [], json_encode([
+            'id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-haiku-4-5',
+            'content' => [['type' => 'text', 'text' => 'ok']], 'stop_reason' => 'end_turn',
+            'usage' => ['input_tokens' => 1, 'output_tokens' => 1],
+        ])));
+        $provider = $this->createProvider();
+        $provider->setHttpClient($client);
+
+        $provider->chat([
+            new Message('user', 'Weather?'),
+            new Message('assistant', '', [new ToolCall('toolu_1', 'get_weather', ['location' => 'Paris', 'days' => 2])]),
+            new Message('tool', '', [], new ToolResult('toolu_1', 'sunny')),
+        ]);
+
+        $input = json_decode($client->getLastRequest()->getBody())->messages[1]->content[0]->input;
+        $this->assertEquals((object) ['location' => 'Paris', 'days' => 2], $input);
+    }
+
+    /**
      * Creates a configured Anthropic provider for testing.
      *
      * @return AnthropicClient
