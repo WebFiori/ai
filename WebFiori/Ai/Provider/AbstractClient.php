@@ -1629,6 +1629,12 @@ abstract class AbstractClient implements ProviderInterface {
      * If a context window strategy is set, messages are automatically truncated
      * to fit within the configured token limit.
      *
+     * In the tool loop, a tool that asks the user a question pauses the stream:
+     * $onComplete receives the paused response ({@see ChatResponse::isPaused()})
+     * and no tokens of that turn are streamed. {@see ChatOption::RESUME} and
+     * {@see ChatOption::RESUME_ANSWER} resume a paused run and stream the rest,
+     * with the same checks as {@see resume()} (ADR-0066).
+     *
      * @param Message[] $messages An array of messages forming the conversation.
      * @param callable $onToken Callback invoked for each token received.
      *        Signature: function(string $token): void
@@ -1667,12 +1673,27 @@ abstract class AbstractClient implements ProviderInterface {
         $startTime = microtime(true);
         $tokenCount = 0;
 
+        // Resuming a paused run (ADR-0066): every check runs before the stream
+        // starts. The tool loop continues with the answered iteration.
+        $resumeFrom = $this->resolveResume($messages, $options);
+        $answers = [];
+
+        if ($resumeFrom !== null) {
+            $answers = $this->checkResumable($resumeFrom, $options, $tools);
+            $messages = array_slice($resumeFrom->getMessages(), 0, -1);
+        }
+
         // Resolve the run once, so its limits are checked before anything is sent
         // and the streaming tool loop uses the same run.
-        $options[ChatOption::RUN_CONTEXT] = $this->resolveRunContext($options);
+        $options[ChatOption::RUN_CONTEXT] = $resumeFrom !== null
+            ? $this->resumeRunContext($resumeFrom, $answers, $model, $options)
+            : $this->resolveRunContext($options);
 
-        // Apply context window strategy if set
-        $messages = $this->applyContextStrategy($messages, $tools);
+        // Apply context window strategy if set. A resumed run applies it in the
+        // tool loop, once the answers are part of the conversation.
+        if ($resumeFrom === null) {
+            $messages = $this->applyContextStrategy($messages, $tools);
+        }
 
         $this->logInfo('Stream chat request started', [
             'provider' => $this->getName(),
@@ -1770,7 +1791,9 @@ abstract class AbstractClient implements ProviderInterface {
                     $tools,
                     $wrappedOnToken,
                     $wrappedOnComplete,
-                    $wrappedOnError
+                    $wrappedOnError,
+                    $resumeFrom,
+                    $answers
                 );
             } else {
                 $retried = false;
@@ -1844,6 +1867,9 @@ abstract class AbstractClient implements ProviderInterface {
      * @param callable $onToken Per-token callback (already wrapped).
      * @param callable $onComplete Completion callback (already wrapped).
      * @param callable $onError Error callback (already wrapped).
+     * @param PausedRun|null $resumeFrom The paused run this call resumes, if any.
+     *        Its answered iteration is handled before the first request.
+     * @param array<string, string> $answers The answers by tool call id.
      */
     private function streamToolLoop(
         array $messages,
@@ -1852,7 +1878,9 @@ abstract class AbstractClient implements ProviderInterface {
         array $tools,
         callable $onToken,
         callable $onComplete,
-        callable $onError
+        callable $onError,
+        ?PausedRun $resumeFrom = null,
+        array $answers = []
     ): void {
         if (!$this->supportsStreamingToolCalls()) {
             // The provider's streaming path cannot surface tool calls, so an
@@ -1893,12 +1921,67 @@ abstract class AbstractClient implements ProviderInterface {
                     Usage::sum([...$earlierUsages, $response->getUsage()]),
                     $response->getFinishReason(),
                     $response->getRequestId(),
-                    $nestedRuns
+                    $nestedRuns,
+                    $response->getPausedRun()
                 );
             }
 
             $onFinalComplete($response);
         };
+
+        // Adds the results of one iteration to the conversation. Returns true when
+        // they end the run: a tool asked the user (ADR-0066), or every tool gave
+        // the final answer, which is streamed as one chunk.
+        $addResults = function (array $toolResults, string $turnModel) use (&$messages, &$iteration, &$earlierUsages, $model, $run, $onToken, $onComplete): bool
+        {
+            $pausedRun = $this->pauseRun($toolResults, $messages, $iteration, $model, $run, $earlierUsages);
+
+            if ($pausedRun !== null) {
+                // No usage of its own: the usage of the turns so far is added on completion.
+                $onComplete(new ChatResponse(new Message(Role::ASSISTANT, ''), $turnModel, null, ChatResponse::FINISH_PAUSED, null, [], $pausedRun));
+
+                return true;
+            }
+
+            foreach ($toolResults as $toolCallId => $result) {
+                $messages[] = new Message(
+                    Role::TOOL,
+                    '',
+                    [],
+                    new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
+                );
+            }
+
+            $finalResponse = $this->finalToolResponse($toolResults, $turnModel);
+
+            if ($finalResponse !== null) {
+                $onToken($finalResponse->getMessage()->getContent());
+                $onComplete($finalResponse);
+
+                return true;
+            }
+
+            return false;
+        };
+
+        if ($resumeFrom !== null) {
+            // The iteration that paused, now with the answers. The count, the usage
+            // and the conversation continue from the paused run.
+            $iteration = $resumeFrom->getIteration();
+            $earlierUsages = [$resumeFrom->getUsage()];
+            $asked = $resumeFrom->getMessages()[count($resumeFrom->getMessages()) - 1];
+            $messages[] = $asked;
+            $toolResults = $this->resumedToolResults($resumeFrom, $answers, $tools, $asked->getToolCalls(), $parallelTools, $messages, $run);
+
+            if ($addResults($toolResults, $resumeFrom->getModel())) {
+                return;
+            }
+
+            if ($this->contextStrategy !== null) {
+                $this->emitStatus($run, Status::TRUNCATING_CONTEXT, ['iteration' => $iteration]);
+            }
+            $messages = $this->applyContextStrategy($messages, $tools);
+        }
 
         while (true) {
             $cancellationToken?->throwIfCancelled();
@@ -1984,23 +2067,7 @@ abstract class AbstractClient implements ProviderInterface {
                 $run
             );
 
-            foreach ($toolResults as $toolCallId => $result) {
-                $messages[] = new Message(
-                    Role::TOOL,
-                    '',
-                    [],
-                    new ToolResult($toolCallId, $result['output'], $result['name'], $result['parts'])
-                );
-            }
-
-            // Every tool of this turn produced the final answer: stream it as one
-            // chunk and end without another request.
-            $finalResponse = $this->finalToolResponse($toolResults, $turnResponse->getModel());
-
-            if ($finalResponse !== null) {
-                $onToken($finalResponse->getMessage()->getContent());
-                $onComplete($finalResponse);
-
+            if ($addResults($toolResults, $turnResponse->getModel())) {
                 return;
             }
         }
