@@ -125,6 +125,9 @@ class GoogleClientConfig extends ClientConfig {
      *        'mistralai' for Mistral. Default is 'google'.
      * @param int $timeout Request timeout in seconds.
      * @param int $connectTimeout Connection timeout in seconds.
+     * @param array<int, string>|array<string, string[]> $dropOptions Chat options
+     *        that must not be sent: a list for every model, or a map from model
+     *        name to a list. See {@see ClientConfig::__construct()}.
      */
     public function __construct(
         string $model = 'gemini-2.5-flash',
@@ -139,9 +142,10 @@ class GoogleClientConfig extends ClientConfig {
         string $imageModel = 'gemini-2.5-flash-preview-image-generation',
         string $publisher = 'google',
         int $timeout = 30,
-        int $connectTimeout = 10
+        int $connectTimeout = 10,
+        array $dropOptions = []
     ) {
-        parent::__construct($model, $timeout, $connectTimeout);
+        parent::__construct($model, $timeout, $connectTimeout, $dropOptions);
 
         $this->apiKey = $apiKey;
         $this->projectId = $projectId;

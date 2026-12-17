@@ -252,6 +252,9 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::MODEL] = $model;
         }
 
+        // Options the configuration says this model must not receive (ADR-0065).
+        $options = $this->applyDropOptions($options, $model);
+
         $startTime = microtime(true);
         $autoExecute = $options[ChatOption::AUTO_EXECUTE_TOOLS] ?? false;
         $temperature = $options[ChatOption::TEMPERATURE] ?? null;
@@ -1534,6 +1537,9 @@ abstract class AbstractClient implements ProviderInterface {
             $options[ChatOption::MODEL] = $model;
         }
 
+        // Options the configuration says this model must not receive (ADR-0065).
+        $options = $this->applyDropOptions($options, $model);
+
         $tools = $options[ChatOption::TOOLS] ?? [];
         $requestId = $options[ChatOption::REQUEST_ID] ?? uniqid('req_', true);
         $startTime = microtime(true);
@@ -1940,6 +1946,39 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         return $truncated;
+    }
+
+    /**
+     * Removes the chat options the client configuration says the model must not receive.
+     *
+     * The options are removed once, before the first request is built, so every
+     * request of the call (tool-loop iterations and the final synthesis included)
+     * is sent without them. A debug line names the removed options.
+     *
+     * @param array<string, mixed> $options The chat options of the call.
+     * @param string|null $model The model the call uses, after aliases are resolved.
+     *
+     * @return array<string, mixed> The options without the dropped ones.
+     */
+    private function applyDropOptions(array $options, ?string $model): array {
+        $dropped = [];
+
+        foreach ($this->configObject->getDropOptionsFor((string) $model) as $option) {
+            if (array_key_exists($option, $options)) {
+                unset($options[$option]);
+                $dropped[] = $option;
+            }
+        }
+
+        if (count($dropped) > 0) {
+            $this->logDebug('Option dropped by config', [
+                'provider' => $this->getName(),
+                'model' => $model,
+                'options' => $dropped,
+            ]);
+        }
+
+        return $options;
     }
 
     /**
