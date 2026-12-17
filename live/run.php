@@ -16,6 +16,7 @@
  *   bedrock   — Bedrock only
  *   fallback  — FallbackProvider only
  *   multiagent — multi-agent runs (Gemini parent, Anthropic agent)
+ *   refusedparams — parameters a model refuses (Anthropic, Gemini)
  *
  * Examples:
  *   source keys/env.sh && php live/run.php
@@ -39,6 +40,7 @@ $suites = [
     'cachedtokens' => 'live/18-cached-tokens.php',
     'midlooptruncation' => 'live/19-google-midloop-truncation.php',
     'multiagent' => 'live/20-multi-agent-runs.php',
+    'refusedparams' => 'live/21-refused-parameters.php',
 ];
 
 $rootDir = __DIR__.'/..';
