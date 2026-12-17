@@ -59,7 +59,11 @@ final class Status {
     //   TOOL_ERROR_NOT_FOUND  → the requested tool was not registered.
     //   TOOL_ERROR_EXCEPTION  → the tool's execute() threw a Throwable.
     //   TOOL_ERROR_RETURNED   → the tool returned ToolResponse::error().
+    //   TOOL_ERROR_INPUT_NOT_SUPPORTED → the tool asked the user a question
+    //     (ToolResponse::needsInput()) inside a nested agent run, which cannot
+    //     pause yet (ADR-0066).
     public const TOOL_ERROR_EXCEPTION = 'exception';
+    public const TOOL_ERROR_INPUT_NOT_SUPPORTED = 'input_not_supported';
     public const TOOL_ERROR_NOT_FOUND = 'not_found';
     public const TOOL_ERROR_RETURNED = 'tool_error';
     public const TOOL_EXECUTING = 'tool_executing';

@@ -236,6 +236,11 @@ class ToolResponse {
      * side effect asks before it acts, and acts in
      * {@see InputAwareToolInterface::executeWithAnswer()}. See ADR-0066.
      *
+     * Only a top-level run pauses. Inside a nested agent run the call fails with
+     * an error result instead (error type
+     * {@see \WebFiori\Ai\Status::TOOL_ERROR_INPUT_NOT_SUPPORTED}), so the agent's
+     * model can ask in its answer.
+     *
      * @param string $question The question shown to the user.
      * @param string[] $options Allowed answers, for display. The library does not
      *        enforce them; a tool that needs a valid answer checks it.

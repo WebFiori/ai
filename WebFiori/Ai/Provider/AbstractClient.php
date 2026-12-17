@@ -2480,6 +2480,23 @@ abstract class AbstractClient implements ProviderInterface {
                             : $tool->execute($toolCall->getArguments());
                     }
 
+                    // Only the top-level run can pause (ADR-0066). A question inside
+                    // a nested run fails the call, so the agent's model can ask in
+                    // its answer instead.
+                    if ($output instanceof ToolResponse && $output->isInputRequest() && $run->getDepth() > 0) {
+                        $ok = false;
+                        $errorType = Status::TOOL_ERROR_INPUT_NOT_SUPPORTED;
+                        $error = "Tool '{$toolCall->getName()}' asked the user a question, but pausing inside an agent "
+                            .'is not supported yet. Ask the user in your answer instead.';
+                        $output = json_encode(['error' => $error]);
+
+                        $this->logDebug('Tool asked the user inside a nested run', [
+                            'tool' => $toolCall->getName(),
+                            'tool_call_id' => $toolCallId,
+                            'depth' => $run->getDepth(),
+                        ]);
+                    }
+
                     // Deterministic failure signal via ToolResponse::error().
                     if ($output instanceof ToolResponse && $output->isError()) {
                         $ok = false;
