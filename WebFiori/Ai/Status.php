@@ -37,6 +37,9 @@ final class Status {
     public const CANCELLED = 'cancelled';
     public const COMPLETED = 'completed';
     public const ERROR = 'error';
+    // A tool asked the user a question and the run paused (ADR-0066). Carries
+    // `pending_inputs`, a list of `tool_call_id`, `tool`, `question`, `options`.
+    public const PAUSED = 'paused';
     // Request lifecycle
     public const PREPARING = 'preparing';
     public const SENDING_REQUEST = 'sending_request';

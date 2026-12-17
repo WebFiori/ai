@@ -10,6 +10,7 @@
  */
 namespace WebFiori\Ai;
 
+use WebFiori\Ai\Run\PausedRun;
 use WebFiori\Ai\Run\RunResult;
 
 /**
@@ -29,6 +30,12 @@ class ChatResponse {
      * request was sent to the model.
      */
     public const FINISH_TOOL_FINAL = 'tool_final';
+
+    /**
+     * Finish reason of a response whose run paused because a tool asked the user
+     * a question. See {@see getPausedRun()}.
+     */
+    public const FINISH_PAUSED = 'paused';
     /**
      * The cost of this request, if pricing is configured.
      *
@@ -78,6 +85,13 @@ class ChatResponse {
     private array $nestedRuns;
 
     /**
+     * The state of the paused run, when a tool asked the user a question.
+     *
+     * @var PausedRun|null
+     */
+    private ?PausedRun $pausedRun;
+
+    /**
      * Creates a new ChatResponse instance.
      *
      * @param Message $message The AI-generated message.
@@ -87,6 +101,8 @@ class ChatResponse {
      * @param string|null $requestId Unique request identifier for tracing.
      * @param RunResult[] $nestedRuns Results of the nested agent runs started
      *        during the run that produced this response.
+     * @param PausedRun|null $pausedRun The state of the run when it paused for
+     *        user input, or null.
      */
     public function __construct(
         Message $message,
@@ -94,7 +110,8 @@ class ChatResponse {
         ?Usage $usage = null,
         ?string $finishReason = null,
         ?string $requestId = null,
-        array $nestedRuns = []
+        array $nestedRuns = [],
+        ?PausedRun $pausedRun = null
     ) {
         $this->message = $message;
         $this->model = $model;
@@ -102,6 +119,7 @@ class ChatResponse {
         $this->finishReason = $finishReason;
         $this->requestId = $requestId;
         $this->nestedRuns = $nestedRuns;
+        $this->pausedRun = $pausedRun;
     }
 
     /**
@@ -124,7 +142,8 @@ class ChatResponse {
             array_map(
                 fn (array $run): RunResult => RunResult::fromArray($run),
                 array_values(array_filter($data['nested_runs'] ?? [], 'is_array'))
-            )
+            ),
+            is_array($data['paused_run'] ?? null) ? PausedRun::fromArray($data['paused_run']) : null
         );
     }
 
@@ -137,6 +156,17 @@ class ChatResponse {
      */
     public function getCost(): ?CostResult {
         return $this->cost;
+    }
+
+    /**
+     * Returns the state of the run when it paused for user input.
+     *
+     * Store {@see PausedRun::toArray()} and resume with the user's answers. See ADR-0066.
+     *
+     * @return PausedRun|null The state, or null when the run did not pause.
+     */
+    public function getPausedRun(): ?PausedRun {
+        return $this->pausedRun;
     }
 
     /**
@@ -244,6 +274,15 @@ class ChatResponse {
     }
 
     /**
+     * Returns whether the run paused because a tool asked the user a question.
+     *
+     * @return bool True when {@see getPausedRun()} has a state.
+     */
+    public function isPaused(): bool {
+        return $this->pausedRun !== null;
+    }
+
+    /**
      * Checks if the response contains tool calls that need to be executed.
      *
      * @return bool True if the AI requested one or more tool invocations.
@@ -279,6 +318,7 @@ class ChatResponse {
             'finish_reason' => $this->finishReason,
             'request_id' => $this->requestId,
             'nested_runs' => array_map(fn (RunResult $run): array => $run->toArray(), $this->nestedRuns),
+            'paused_run' => $this->pausedRun?->toArray(),
         ];
     }
 }

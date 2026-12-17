@@ -59,6 +59,8 @@ use WebFiori\Ai\Redaction\RedactionConfig;
 use WebFiori\Ai\Redaction\RedactionService;
 use WebFiori\Ai\RetryConfig;
 use WebFiori\Ai\Role;
+use WebFiori\Ai\Run\PausedRun;
+use WebFiori\Ai\Run\PendingInput;
 use WebFiori\Ai\Run\RunContext;
 use WebFiori\Ai\Run\RunResult;
 use WebFiori\Ai\Run\RunStats;
@@ -431,6 +433,24 @@ abstract class AbstractClient implements ProviderInterface {
                     $toolCalls = $response->getMessage()->getToolCalls();
                     $toolResults = $this->executeTools($tools, $toolCalls, $parallelTools, $messages, $run);
 
+                    // A tool asked the user a question: stop here and hand the state
+                    // of the run to the caller (ADR-0066).
+                    $pausedRun = $this->pauseRun($toolResults, $messages, $iteration, $model, $run, $requestUsages);
+
+                    if ($pausedRun !== null) {
+                        $response = new ChatResponse(
+                            new Message(Role::ASSISTANT, ''),
+                            $response->getModel(),
+                            $pausedRun->getUsage(),
+                            ChatResponse::FINISH_PAUSED,
+                            null,
+                            [],
+                            $pausedRun
+                        );
+
+                        break;
+                    }
+
                     foreach ($toolResults as $toolCallId => $result) {
                         $this->logDebug('Tool executed', [
                             'tool' => $result['name'],
@@ -543,7 +563,9 @@ abstract class AbstractClient implements ProviderInterface {
                         $response->getModel(),
                         Usage::sum($requestUsages),
                         $response->getFinishReason(),
-                        $response->getRequestId()
+                        $response->getRequestId(),
+                        [],
+                        $response->getPausedRun()
                     );
                 }
             }
@@ -583,7 +605,8 @@ abstract class AbstractClient implements ProviderInterface {
                 $response->getUsage(),
                 $response->getFinishReason(),
                 $response->getRequestId() ?? $requestId,
-                $this->nestedRunsOf($run)
+                $this->nestedRunsOf($run),
+                $response->getPausedRun()
             );
 
             // Calculate and attach cost if pricing is configured
@@ -646,7 +669,8 @@ abstract class AbstractClient implements ProviderInterface {
                 'total_tokens' => $response->getUsage()?->getTotalTokens(),
                 'cost' => $response->getCost()?->getTotal(),
                 'currency' => $response->getCost()?->getCurrency(),
-            ] + ($endedByTool !== null ? ['ended_by_tool' => $endedByTool] : []));
+            ] + ($endedByTool !== null ? ['ended_by_tool' => $endedByTool] : [])
+              + ($response->isPaused() ? ['paused' => true] : []));
 
             // Extract and store facts from the response
             if ($this->memory !== null && $this->rememberStrategy !== null) {
@@ -2347,7 +2371,7 @@ abstract class AbstractClient implements ProviderInterface {
                     'ok' => true,
                     'multimodal' => !empty($parts),
                     'parts_count' => count($parts),
-                ]);
+                ] + ($output instanceof ToolResponse && $output->isInputRequest() ? ['needs_input' => true] : []));
             } else {
                 // Emit TOOL_FAILED for status-switching consumers; TOOL_COMPLETED
                 // is intentionally not emitted on failure. The `ok`/`error`/
@@ -2376,6 +2400,10 @@ abstract class AbstractClient implements ProviderInterface {
                 'ok' => $ok,
                 // An error result is never final, so a failed tool cannot end the loop.
                 'final' => $output instanceof ToolResponse && $output->isFinal(),
+                // A question for the user pauses the loop (ADR-0066).
+                'input' => $output instanceof ToolResponse && $output->isInputRequest()
+                    ? new PendingInput($toolCallId, $toolCall->getName(), $toolCall->getArguments(), (string) $output->getQuestion(), $output->getInputOptions())
+                    : null,
             ];
         }
 
@@ -3006,6 +3034,64 @@ abstract class AbstractClient implements ProviderInterface {
         }
 
         $sink->emit($status, $run->tag($context));
+    }
+
+    /**
+     * Returns the state to pause with, when a tool of the iteration asked the user.
+     *
+     * The other tool calls of the iteration have run. Their results are kept, and
+     * the state holds the conversation up to the assistant turn that asked, the
+     * usage so far, and the counters and nested results of the run. A paused
+     * status lists the questions.
+     *
+     * @param array<string, array{name: string, output: string, parts: array, input: PendingInput|null}> $toolResults
+     *        The results of the iteration, from {@see executeTools()}.
+     * @param Message[] $messages The conversation, ending with the assistant turn that asked.
+     * @param int $iteration The current iteration.
+     * @param string|null $model The model of the call.
+     * @param RunContext $run The run.
+     * @param array<int, Usage|null> $requestUsages The usage of each request so far.
+     *
+     * @return PausedRun|null The state, or null when no tool asked.
+     */
+    private function pauseRun(array $toolResults, array $messages, int $iteration, ?string $model, RunContext $run, array $requestUsages): ?PausedRun {
+        $pending = [];
+        $completed = [];
+
+        foreach ($toolResults as $toolCallId => $result) {
+            if ($result['input'] !== null) {
+                $pending[] = $result['input'];
+            } else {
+                $completed[(string) $toolCallId] = new ToolResult((string) $toolCallId, $result['output'], $result['name'], $result['parts']);
+            }
+        }
+
+        if (count($pending) === 0) {
+            return null;
+        }
+
+        $this->emitStatus($run, Status::PAUSED, [
+            'pending_inputs' => array_map(fn (PendingInput $p): array => [
+                'tool_call_id' => $p->getToolCallId(),
+                'tool' => $p->getTool(),
+                'question' => $p->getQuestion(),
+                'options' => $p->getOptions(),
+            ], $pending),
+        ]);
+
+        return new PausedRun(
+            $run->getRunId(),
+            time(),
+            $this->getName(),
+            (string) $model,
+            $messages,
+            $completed,
+            $pending,
+            $iteration,
+            Usage::sum($requestUsages),
+            $run->getStats()->getResults(),
+            $run->getStats()->toArray()
+        );
     }
 
     /**

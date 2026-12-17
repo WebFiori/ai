@@ -166,4 +166,20 @@ class RunStats {
 
         return ++$this->agentCalls;
     }
+
+    /**
+     * Returns the counters and limits as plain data, for a paused run.
+     *
+     * The results are not included: a paused run keeps them on its own.
+     *
+     * @return array{agent_calls: int, calls_by_agent: array<string, int>, max_depth: int|null, max_agent_calls: int|null} The data.
+     */
+    public function toArray(): array {
+        return [
+            'agent_calls' => $this->agentCalls,
+            'calls_by_agent' => $this->callsByAgent,
+            'max_depth' => $this->maxDepth,
+            'max_agent_calls' => $this->maxAgentCalls,
+        ];
+    }
 }
