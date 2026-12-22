@@ -34,9 +34,24 @@ jobs:
     with:
       required-secrets: CODECOV_TOKEN
 
+  env-found:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@feat/verify-config
+    secrets: inherit
+    with:
+      environment: verify-config-test
+      required-secrets: ENV_ONLY_SECRET, CODECOV_TOKEN
+      required-vars: ENV_ONLY_VAR
+
+  env-not-used:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@feat/verify-config
+    secrets: inherit
+    with:
+      required-secrets: ENV_ONLY_SECRET
+      required-vars: ENV_ONLY_VAR
+
   assert:
     name: Assert the results
-    needs: [present, optional-missing, required-missing, no-inherit]
+    needs: [present, optional-missing, required-missing, no-inherit, env-found, env-not-used]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -53,6 +68,10 @@ jobs:
           O_REQ_OPT: ${{ needs.required-missing.outputs.missing-optional }}
           R_NOINH: ${{ needs.no-inherit.result }}
           O_NOINH: ${{ needs.no-inherit.outputs.missing-required }}
+          R_ENV: ${{ needs.env-found.result }}
+          O_ENV: ${{ needs.env-found.outputs.ok }}
+          R_NOENV: ${{ needs.env-not-used.result }}
+          O_NOENV: ${{ needs.env-not-used.outputs.missing-required }}
         run: |
           fail=0
           expect() { if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', expected '$3'"; fail=1; fi; }
@@ -67,4 +86,8 @@ jobs:
           expect "required-missing optional list" "$O_REQ_OPT" "secrets.NOPE_OPTIONAL_SECRET"
           expect "no-inherit result"              "$R_NOINH" failure
           expect "no-inherit list"                "$O_NOINH" "secrets.CODECOV_TOKEN"
+          expect "env-found result"               "$R_ENV" success
+          expect "env-found ok"                   "$O_ENV" true
+          expect "env-not-used result"            "$R_NOENV" failure
+          expect "env-not-used list"              "$O_NOENV" "secrets.ENV_ONLY_SECRET,vars.ENV_ONLY_VAR"
           exit $fail
