@@ -18,6 +18,7 @@
  *   multiagent — multi-agent runs (Gemini parent, Anthropic agent)
  *   refusedparams — parameters a model refuses (Anthropic, Gemini)
  *   suspendresume — suspend and resume the tool loop (Anthropic, Gemini)
+ *   runtimebudget — a time budget for a run (Anthropic, Gemini)
  *
  * Examples:
  *   source keys/env.sh && php live/run.php
@@ -43,6 +44,7 @@ $suites = [
     'multiagent' => 'live/20-multi-agent-runs.php',
     'refusedparams' => 'live/21-refused-parameters.php',
     'suspendresume' => 'live/22-suspend-resume.php',
+    'runtimebudget' => 'live/23-run-time-budget.php',
 ];
 
 $rootDir = __DIR__.'/..';
