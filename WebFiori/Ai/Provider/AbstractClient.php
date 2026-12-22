@@ -1982,12 +1982,17 @@ abstract class AbstractClient implements ProviderInterface {
             return false;
         };
 
+        // The last turn that called tools: the text of a run cut short by the time
+        // budget is the text of that turn.
+        $lastTurn = null;
+
         if ($resumeFrom !== null) {
             // The iteration that paused, now with the answers. The count, the usage
             // and the conversation continue from the paused run.
             $iteration = $resumeFrom->getIteration();
             $earlierUsages = [$resumeFrom->getUsage()];
             $asked = $resumeFrom->getMessages()[count($resumeFrom->getMessages()) - 1];
+            $lastTurn = new ChatResponse($asked, $resumeFrom->getModel());
             $messages[] = $asked;
             $toolResults = $this->resumedToolResults($resumeFrom, $answers, $tools, $asked->getToolCalls(), $parallelTools, $messages, $run);
 
@@ -2003,6 +2008,14 @@ abstract class AbstractClient implements ProviderInterface {
 
         while (true) {
             $cancellationToken?->throwIfCancelled();
+
+            // A spent time budget starts no new request (ADR-0067).
+            if ($run->getStats()->isTimeSpent()) {
+                $this->reportTimeLimit($run);
+                $this->streamAfterTimeLimit($lastTurn, $messages, $options, $model, $cancellationToken, $run, $retried, $onToken, $onComplete);
+
+                return;
+            }
 
             // Capture this turn's final response without forwarding it to the
             // outer onComplete yet (the loop decides whether this is the final
@@ -2076,6 +2089,7 @@ abstract class AbstractClient implements ProviderInterface {
             $iteration++;
             $earlierUsages[] = $turnResponse->getUsage();
             $messages[] = $turnResponse->getMessage();
+            $lastTurn = $turnResponse;
 
             $toolResults = $this->executeTools(
                 $tools,
@@ -2179,6 +2193,92 @@ abstract class AbstractClient implements ProviderInterface {
             $this->dropRefusedHint($options, $hint, $refusal, $model);
             $this->doStreamChat($rebuild($options), $onToken, $onComplete, $onError);
         }
+    }
+
+    /**
+     * Ends a streaming tool loop that stopped because the time budget was spent (ADR-0067).
+     *
+     * The top-level run streams one more turn without tools, which can end after
+     * the budget by that request. If it fails, or in a nested run, the response is
+     * the text of the last turn that called tools, streamed as one chunk unless
+     * tokens were already streamed. A failure of the final request is logged, not
+     * reported to onError. A cancellation is never swallowed.
+     *
+     * @param ChatResponse|null $lastTurn The last turn that called tools, or null.
+     * @param Message[] $messages The conversation, ending with the tool results.
+     * @param array<string, mixed> $options The streaming options.
+     * @param string|null $model The resolved model id.
+     * @param CancellationToken|null $cancellationToken The token of the call.
+     * @param RunContext $run The run.
+     * @param bool $retried Whether the call already retried without a refused hint.
+     * @param callable $onToken Per-token callback (already wrapped).
+     * @param callable $onComplete Completion callback (already wrapped).
+     */
+    private function streamAfterTimeLimit(
+        ?ChatResponse $lastTurn,
+        array $messages,
+        array $options,
+        ?string $model,
+        ?CancellationToken $cancellationToken,
+        RunContext $run,
+        bool &$retried,
+        callable $onToken,
+        callable $onComplete
+    ): void {
+        $streamed = false;
+
+        if ($run->getDepth() === 0) {
+            $error = null;
+
+            try {
+                $this->streamFinalSynthesis(
+                    $messages,
+                    $options,
+                    $model,
+                    $cancellationToken,
+                    $run,
+                    $retried,
+                    function (string $token) use ($onToken, &$streamed): void {
+                        $streamed = true;
+                        $onToken($token);
+                    },
+                    function ($response) use ($onComplete): void {
+                        $onComplete(new ChatResponse(
+                            $response->getMessage(),
+                            $response->getModel(),
+                            $response->getUsage(),
+                            ChatResponse::FINISH_TIME_LIMIT
+                        ));
+                    },
+                    function ($e) use (&$error): void {
+                        $error = $e;
+                    }
+                );
+            } catch (OperationCancelledException $e) {
+                throw $e;
+            } catch (\Throwable $e) {
+                $error = $e;
+            }
+
+            if ($error === null) {
+                return;
+            }
+
+            $this->logWarning('The final request after the time limit failed, returning the text so far', [
+                'provider' => $this->getName(),
+                'model' => $model,
+                'error' => $error->getMessage(),
+            ]);
+        }
+
+        $text = $lastTurn?->getMessage()->getContent() ?? '';
+
+        if (!$streamed && $text !== '') {
+            $onToken($text);
+        }
+
+        // No usage of its own: the usage of the turns so far is added on completion.
+        $onComplete(new ChatResponse(new Message(Role::ASSISTANT, $text), $lastTurn?->getModel() ?? (string) $model, null, ChatResponse::FINISH_TIME_LIMIT));
     }
 
     /**
