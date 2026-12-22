@@ -1,0 +1,29 @@
+name: Pin test (temporary)
+
+on:
+  pull_request:
+    branches: [ dev ]
+
+jobs:
+  test:
+    uses: WebFiori/workflows/.github/workflows/test-php.yaml@ci/pin-ubuntu
+    with:
+      php-version: '8.5'
+  coverage:
+    needs: test
+    uses: WebFiori/workflows/.github/workflows/coverage-codecov.yaml@ci/pin-ubuntu
+    with:
+      php-version: '8.5'
+      coverage-file: php-8.5-coverage.xml
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+  quality:
+    needs: test
+    uses: WebFiori/workflows/.github/workflows/quality-sonarcloud.yaml@ci/pin-ubuntu
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+  verify:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@ci/pin-ubuntu
+    secrets: inherit
+    with:
+      required-secrets: CODECOV_TOKEN, SONAR_TOKEN
