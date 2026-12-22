@@ -12,6 +12,7 @@ namespace WebFiori\Ai\Tool;
 
 use WebFiori\Ai\Cancellation\CancellationToken;
 use WebFiori\Ai\ChatOption;
+use WebFiori\Ai\ChatResponse;
 use WebFiori\Ai\Message;
 use WebFiori\Ai\Provider\ProviderInterface;
 use WebFiori\Ai\Role;
@@ -622,6 +623,9 @@ class AgentTool implements RunAwareToolInterface {
             throw $e;
         }
 
+        // The run stopped because the time budget was spent (ADR-0067).
+        $timeLimited = $response->getFinishReason() === ChatResponse::FINISH_TIME_LIMIT;
+
         // Report the nested run to the top-level run: what it cost and what it did.
         $result = new RunResult(
             $this->name,
@@ -631,7 +635,8 @@ class AgentTool implements RunAwareToolInterface {
             $child->getTrace()->getToolCalls(),
             (int) ((microtime(true) - $start) * 1000),
             null,
-            $child->getTrace()->getCost() ?? $response->getCost()
+            $child->getTrace()->getCost() ?? $response->getCost(),
+            $timeLimited
         );
         $run->getStats()->addResult($result);
         $run->emit(Status::AGENT_COMPLETED, [
@@ -639,7 +644,7 @@ class AgentTool implements RunAwareToolInterface {
             'tool_call_id' => $toolCallId,
             'duration_ms' => (int) ((microtime(true) - $start) * 1000),
             'ok' => true,
-        ]);
+        ] + ($timeLimited ? ['time_limited' => true] : []));
 
         if ($this->memory !== null && $this->rememberStrategy !== null) {
             $facts = $this->rememberStrategy->extract($this->conversationContext, $response->getMessage()->getContent());
@@ -650,6 +655,13 @@ class AgentTool implements RunAwareToolInterface {
         }
 
         $content = $response->getMessage()->getContent();
+
+        // A cut-short answer may be incomplete, so it is never a final answer: the
+        // parent reads the note and decides.
+        if ($timeLimited) {
+            return $content."\n\n".'[The agent "'.$this->name.'" stopped at the time limit of '
+                .$run->getStats()->getTimeLimit().' seconds, so its answer may be incomplete.]';
+        }
 
         return $this->finalAnswer ? ToolResponse::final($content) : $content;
     }

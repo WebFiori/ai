@@ -108,6 +108,7 @@ class RunResultTest extends TestCase {
             'duration_ms' => 250,
             'error' => null,
             'cost' => null,
+            'time_limited' => false,
         ], $result->toArray());
     }
 

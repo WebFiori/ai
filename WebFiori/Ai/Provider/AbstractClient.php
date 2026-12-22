@@ -63,6 +63,7 @@ use WebFiori\Ai\Role;
 use WebFiori\Ai\Run\PausedRun;
 use WebFiori\Ai\Run\PendingInput;
 use WebFiori\Ai\Run\RunContext;
+use WebFiori\Ai\Run\RunLimit;
 use WebFiori\Ai\Run\RunResult;
 use WebFiori\Ai\Run\RunStats;
 use WebFiori\Ai\Run\RunTimeScope;
@@ -2484,6 +2485,18 @@ abstract class AbstractClient implements ProviderInterface {
                 $ok = false;
                 $errorType = Status::TOOL_ERROR_TIME_LIMIT;
                 $error = 'The time limit of '.$run->getStats()->getTimeLimit().' seconds was reached, so this tool was not run.';
+
+                // An agent is reported like the other limits that stop an agent.
+                if ($tool instanceof AgentTool) {
+                    $limit = new RunLimit(RunLimit::TIME, (float) $run->getStats()->getTimeLimit());
+                    $this->emitStatus($run, Status::AGENT_LIMIT_REACHED, [
+                        'agent' => $tool->getName(),
+                        'tool_call_id' => $toolCallId,
+                        'limit' => $limit->getLimit(),
+                        'max' => $limit->getMax(),
+                    ]);
+                    $error = $limit->message($tool->getName());
+                }
                 $output = $error;
             } elseif ($tool === null) {
                 // Tool not registered — surface as a per-tool failure rather
