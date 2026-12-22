@@ -12,7 +12,7 @@ concurrency:
 jobs:
   test:
     name: Run Tests
-    uses: WebFiori/workflows/.github/workflows/test-php.yaml@v1.2.7
+    uses: WebFiori/workflows/.github/workflows/test-php.yaml@main
     with:
       php-version: '8.2'
       phpunit-config: 'tests/phpunit.xml'
@@ -20,7 +20,7 @@ jobs:
   code-coverage:
     name: Coverage
     needs: test
-    uses: WebFiori/workflows/.github/workflows/coverage-codecov.yaml@v1.2.7
+    uses: WebFiori/workflows/.github/workflows/coverage-codecov.yaml@main
     with:
       php-version: '8.2'
       coverage-file: 'php-8.2-coverage.xml'
