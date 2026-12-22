@@ -70,11 +70,11 @@ class TimeBudgetTest extends TestCase {
         $this->assertSame(50.0, $stats->getTimeUsed());
     }
 
-    public function testTimeUsedBeforeIsPartOfTheBudget(): void {
+    public function testTimeUsedBeforeIsPartOfTheBudgetInScopeRun(): void {
         $now = 5.0;
         $stats = new RunStats(null, null, 10.0, 4.0, function () use (&$now): float {
             return $now;
-        });
+        }, RunTimeScope::RUN);
 
         $this->assertSame(6.0, $stats->getRemainingSeconds());
         $this->assertSame(4.0, $stats->getTimeUsed());
@@ -114,7 +114,7 @@ class TimeBudgetTest extends TestCase {
     }
 
     public function testTheTimeLimitIsCheckedAfterDepthAndBeforeCalls(): void {
-        $stats = new RunStats(1, 0, 1.0, 5.0, fn (): float => 0.0);
+        $stats = new RunStats(1, 0, 1.0, 5.0, fn (): float => 0.0, RunTimeScope::RUN);
 
         $this->assertSame(RunLimit::DEPTH, $stats->findExceededLimit(2, 'a')->getLimit());
         $this->assertSame(RunLimit::TIME, $stats->findExceededLimit(1, 'a')->getLimit());
@@ -126,7 +126,7 @@ class TimeBudgetTest extends TestCase {
             return $now;
         };
 
-        $stats = RunStats::restore(['agent_calls' => 1], [], 8.0, 3.0, $clock);
+        $stats = RunStats::restore(['agent_calls' => 1], [], 8.0, 3.0, $clock, RunTimeScope::RUN);
         $now = 2.0;
 
         $this->assertSame(3.0, $stats->getRemainingSeconds());

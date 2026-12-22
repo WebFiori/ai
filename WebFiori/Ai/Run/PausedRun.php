@@ -121,6 +121,13 @@ final class PausedRun {
     private array $stats;
 
     /**
+     * Seconds the run worked before the pause.
+     *
+     * @var float
+     */
+    private float $timeUsed;
+
+    /**
      * Total usage of the requests before the pause.
      *
      * @var Usage|null
@@ -149,6 +156,8 @@ final class PausedRun {
      * @param Usage|null $usage Total usage of the requests before the pause.
      * @param RunResult[] $nestedRuns Results of the nested agent runs before the pause.
      * @param array<string, mixed> $stats Counters and limits of the run tree.
+     * @param float $timeUsed Seconds the run worked before the pause, without the
+     *        time spent waiting for the user.
      *
      * @throws \InvalidArgumentException If there is no pending input.
      */
@@ -163,8 +172,11 @@ final class PausedRun {
         int $iteration,
         ?Usage $usage,
         array $nestedRuns,
-        array $stats
+        array $stats,
+        float $timeUsed = 0.0
     ) {
+        $this->timeUsed = $timeUsed;
+
         if (count($pendingInputs) === 0) {
             throw new \InvalidArgumentException('A paused run needs at least one pending input.');
         }
@@ -258,7 +270,8 @@ final class PausedRun {
             $data['iteration'],
             is_array($data['usage'] ?? null) ? Usage::fromArray($data['usage']) : null,
             array_map(fn (array $r): RunResult => RunResult::fromArray($r), $items($data['nested_runs'], 'nested_runs')),
-            $data['stats']
+            $data['stats'],
+            self::timeUsedFrom($data)
         );
         $state->verified = $signingKey !== null;
 
@@ -358,6 +371,17 @@ final class PausedRun {
     }
 
     /**
+     * Returns the seconds the run worked before the pause, without the time spent
+     * waiting for the user. Counted against the budget when the resuming call
+     * uses {@see RunTimeScope::RUN}.
+     *
+     * @return float The seconds.
+     */
+    public function getTimeUsed(): float {
+        return $this->timeUsed;
+    }
+
+    /**
      * Returns the total usage of the requests before the pause.
      *
      * @return Usage|null The usage, or null when none was reported.
@@ -431,6 +455,7 @@ final class PausedRun {
             'usage' => $this->usage?->toArray(),
             'nested_runs' => array_map(fn (RunResult $r): array => $r->toArray(), $this->nestedRuns),
             'stats' => $this->stats,
+            'time_used' => $this->timeUsed,
         ];
 
         if ($signingKey !== null) {
@@ -538,6 +563,31 @@ final class PausedRun {
         }
 
         return array_map(fn ($item) => self::sortKeys($item), $value);
+    }
+
+    /**
+     * Reads the time the run worked from the array form.
+     *
+     * The field is optional, so a state written before it existed reads as 0.
+     *
+     * @param array<string, mixed> $data The data.
+     *
+     * @return float The seconds.
+     *
+     * @throws ResumeStateException If the field is there but is not a non-negative finite number.
+     */
+    private static function timeUsedFrom(array $data): float {
+        if (!array_key_exists('time_used', $data)) {
+            return 0.0;
+        }
+
+        $value = $data['time_used'];
+
+        if ((!is_int($value) && !is_float($value)) || !is_finite($value) || $value < 0) {
+            throw new ResumeStateException(ResumeStateException::REASON_INVALID_FORMAT, "The paused run has no valid 'time_used'.");
+        }
+
+        return (float) $value;
     }
 
     /**

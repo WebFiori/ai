@@ -101,7 +101,9 @@ class RunStats {
      * @param int|null $maxDepth The maximum nesting depth, or null for no limit.
      * @param int|null $maxAgentCalls The maximum number of agent runs, or null for no limit.
      * @param float|null $timeLimit The time budget in seconds, or null for none.
-     * @param float $timeUsedBefore Seconds the run already worked, counted against the budget.
+     * @param float $timeUsedBefore Seconds the run worked before this clock
+     *        started, in the calls it was paused after. Always part of
+     *        {@see getTimeUsed()}, and counted against the budget only in scope RUN.
      * @param callable|null $clock Returns the current time in seconds on a
      *        monotonic clock. Defaults to hrtime(); mainly for tests.
      * @param RunTimeScope $timeScope What the budget covers. Reported in events.
@@ -219,7 +221,11 @@ class RunStats {
             return null;
         }
 
-        return max(0.0, $this->timeLimit - $this->getTimeUsed());
+        $counted = $this->timeScope === RunTimeScope::RUN
+            ? $this->getTimeUsed()
+            : ($this->clock)() - $this->startedAt;
+
+        return max(0.0, $this->timeLimit - $counted);
     }
 
     /**
@@ -250,8 +256,8 @@ class RunStats {
     }
 
     /**
-     * Returns the seconds the run has worked: the time before this clock started
-     * (a resumed run) plus the time since.
+     * Returns the seconds the run has worked, in every scope: the time before this
+     * clock started (a resumed run) plus the time since. A pause records it.
      *
      * @return float The seconds.
      */
@@ -302,7 +308,8 @@ class RunStats {
      * @param array<string, mixed> $data The data of {@see toArray()}.
      * @param RunResult[] $results The results of the nested runs before the pause.
      * @param float|null $timeLimit The time budget of the resuming call, or null for none.
-     * @param float $timeUsedBefore Seconds the run already worked, counted against the budget.
+     * @param float $timeUsedBefore Seconds the run worked before it paused. Counted
+     *        against the budget only in scope RUN.
      * @param callable|null $clock Returns the current time in seconds; mainly for tests.
      * @param RunTimeScope $timeScope What the budget covers.
      *

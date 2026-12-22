@@ -3304,7 +3304,8 @@ abstract class AbstractClient implements ProviderInterface {
             $iteration,
             Usage::sum($requestUsages),
             $run->getStats()->getResults(),
-            $run->getStats()->toArray()
+            $run->getStats()->toArray(),
+            $run->getStats()->getTimeUsed()
         );
     }
 
@@ -3652,7 +3653,7 @@ abstract class AbstractClient implements ProviderInterface {
     private function resumeRunContext(PausedRun $state, array $answers, ?string $model, array $options): RunContext {
         $run = RunContext::root(
             $this->cancellationFrom($options),
-            RunStats::restore($state->getStats(), $state->getNestedRuns(), $this->timeLimitOption($options), 0.0, null, $options[ChatOption::RUN_TIME_SCOPE] ?? RunTimeScope::CALL),
+            RunStats::restore($state->getStats(), $state->getNestedRuns(), $this->timeLimitOption($options), $state->getTimeUsed(), null, $options[ChatOption::RUN_TIME_SCOPE] ?? RunTimeScope::CALL),
             $this->statusEmitter
         );
 
