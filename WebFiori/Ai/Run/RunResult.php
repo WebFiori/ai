@@ -62,6 +62,13 @@ class RunResult {
     private int $requestCount;
 
     /**
+     * Whether the run stopped because the time budget was spent.
+     *
+     * @var bool
+     */
+    private bool $timeLimited;
+
+    /**
      * Tools the run called, each as an array with 'name' and 'ok'.
      *
      * @var array<int, array{name: string, ok: bool}>
@@ -89,6 +96,8 @@ class RunResult {
      *        usage of the requests it sent before failing.
      * @param CostResult|null $cost The cost of the run in the currency of the
      *        provider that ran it, or null when pricing is not configured.
+     * @param bool $timeLimited Whether the run stopped because the time budget
+     *        (ChatOption::RUN_TIME_LIMIT) was spent, so its answer may be incomplete.
      */
     public function __construct(
         string $agent,
@@ -98,8 +107,10 @@ class RunResult {
         array $toolCalls,
         int $durationMs,
         ?string $error = null,
-        ?CostResult $cost = null
+        ?CostResult $cost = null,
+        bool $timeLimited = false
     ) {
+        $this->timeLimited = $timeLimited;
         $this->agent = $agent;
         $this->model = $model;
         $this->usage = $usage;
@@ -135,7 +146,8 @@ class RunResult {
             $toolCalls,
             (int) ($data['duration_ms'] ?? 0),
             isset($data['error']) ? (string) $data['error'] : null,
-            isset($data['cost']) && is_array($data['cost']) ? CostResult::fromArray($data['cost']) : null
+            isset($data['cost']) && is_array($data['cost']) ? CostResult::fromArray($data['cost']) : null,
+            (bool) ($data['time_limited'] ?? false)
         );
     }
 
@@ -212,6 +224,17 @@ class RunResult {
     }
 
     /**
+     * Returns whether the run stopped because the time budget was spent.
+     *
+     * Its answer is the text the agent had, and may be incomplete.
+     *
+     * @return bool True when the run was cut short by the time budget.
+     */
+    public function isTimeLimited(): bool {
+        return $this->timeLimited;
+    }
+
+    /**
      * Returns the array form of this result.
      *
      * @return array<string, mixed> The data.
@@ -226,6 +249,7 @@ class RunResult {
             'duration_ms' => $this->durationMs,
             'error' => $this->error,
             'cost' => $this->cost?->toArray(),
+            'time_limited' => $this->timeLimited,
         ];
     }
 }

@@ -40,6 +40,7 @@ A provider-agnostic AI library for PHP. Supports chat completions, embeddings, i
 | <a target="_blank" href="https://github.com/WebFiori/ai/actions/workflows/php83.yaml"><img src="https://github.com/WebFiori/ai/actions/workflows/php83.yaml/badge.svg?branch=main"></a> |
 | <a target="_blank" href="https://github.com/WebFiori/ai/actions/workflows/php84.yaml"><img src="https://github.com/WebFiori/ai/actions/workflows/php84.yaml/badge.svg?branch=main"></a> |
 | <a target="_blank" href="https://github.com/WebFiori/ai/actions/workflows/php85.yaml"><img src="https://github.com/WebFiori/ai/actions/workflows/php85.yaml/badge.svg?branch=main"></a> |
+| <a target="_blank" href="https://github.com/WebFiori/ai/actions/workflows/php86.yaml"><img src="https://github.com/WebFiori/ai/actions/workflows/php86.yaml/badge.svg?branch=main"></a> |
 
 ## Installation
 

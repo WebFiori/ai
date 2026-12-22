@@ -36,6 +36,13 @@ class ChatResponse {
      * a question. See {@see getPausedRun()}.
      */
     public const FINISH_PAUSED = 'paused';
+
+    /**
+     * Finish reason of a response written after the time budget of the run was
+     * spent (ChatOption::RUN_TIME_LIMIT, ADR-0067): tool calls were skipped, and
+     * the answer is the model's final request without tools, or the text so far.
+     */
+    public const FINISH_TIME_LIMIT = 'time_limit';
     /**
      * The cost of this request, if pricing is configured.
      *

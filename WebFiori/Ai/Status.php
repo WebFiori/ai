@@ -51,6 +51,10 @@ final class Status {
     public const FINAL_SYNTHESIS = 'final_synthesis';
 
     // Tool execution
+    // The time budget of the run (ChatOption::RUN_TIME_LIMIT) was found spent.
+    // Emitted once per run tree, with `limit_seconds`, `used_seconds` and
+    // `scope` ('call' or 'run'). ADR-0067.
+    public const TIME_LIMIT_REACHED = 'time_limit_reached';
     public const TOOL_CALLING = 'tool_calling';
     public const TOOL_COMPLETED = 'tool_completed';
     // Allowed values for the `error_type` field on TOOL_FAILED (and on
@@ -66,6 +70,9 @@ final class Status {
     public const TOOL_ERROR_INPUT_NOT_SUPPORTED = 'input_not_supported';
     public const TOOL_ERROR_NOT_FOUND = 'not_found';
     public const TOOL_ERROR_RETURNED = 'tool_error';
+    // TOOL_ERROR_TIME_LIMIT → the time budget of the run was spent, so the call
+    //     was not run (ChatOption::RUN_TIME_LIMIT, ADR-0067).
+    public const TOOL_ERROR_TIME_LIMIT = 'time_limit';
     public const TOOL_EXECUTING = 'tool_executing';
     public const TOOL_FAILED = 'tool_failed';
 
