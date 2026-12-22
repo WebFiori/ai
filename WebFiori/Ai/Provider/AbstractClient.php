@@ -448,6 +448,7 @@ abstract class AbstractClient implements ProviderInterface {
             if ($autoExecute && count($tools) > 0) {
                 // A resumed run continues the count of the run that paused.
                 $iteration = $resumeFrom !== null ? $resumeFrom->getIteration() - 1 : 0;
+                $timeStopped = false;
                 $parallelTools = $options[ChatOption::PARALLEL_TOOL_EXECUTION] ?? true;
                 $formattedCount = count($messages); // Track how many messages are already formatted
                 $cancellationToken = $this->cancellationFrom($options);
@@ -552,6 +553,16 @@ abstract class AbstractClient implements ProviderInterface {
                     // loop here, before the next provider round-trip is issued.
                     $cancellationToken?->throwIfCancelled();
 
+                    // A spent time budget starts no new request (ADR-0067). The
+                    // top-level run asks the model once more without tools below,
+                    // a nested run returns the text it has.
+                    if ($run->getStats()->isTimeSpent()) {
+                        $this->reportTimeLimit($run);
+                        $timeStopped = true;
+
+                        break;
+                    }
+
                     if ($rebuild) {
                         $request = $this->buildChatRequest($messages, $options)
                             ->withCancellationToken($cancellationToken);
@@ -582,6 +593,10 @@ abstract class AbstractClient implements ProviderInterface {
                     $response = $this->parseChatResponse($httpResponse);
                     $this->recordResponse($run, $response);
                     $requestUsages[] = $response->getUsage();
+                }
+
+                if ($timeStopped) {
+                    $response = $this->finishAfterTimeLimit($response, $messages, $options, $model, $requestId, $cancellationToken, $run, $retried, $requestUsages);
                 }
 
                 // Final synthesis pass (ADR-0059): the loop exited while the
@@ -714,7 +729,8 @@ abstract class AbstractClient implements ProviderInterface {
                 'cost' => $response->getCost()?->getTotal(),
                 'currency' => $response->getCost()?->getCurrency(),
             ] + ($endedByTool !== null ? ['ended_by_tool' => $endedByTool] : [])
-              + ($response->isPaused() ? ['paused' => true] : []));
+              + ($response->isPaused() ? ['paused' => true] : [])
+              + ($response->getFinishReason() === ChatResponse::FINISH_TIME_LIMIT ? ['time_limit' => true] : []));
 
             // Extract and store facts from the response
             if ($this->memory !== null && $this->rememberStrategy !== null) {
@@ -2432,16 +2448,22 @@ abstract class AbstractClient implements ProviderInterface {
             $tool = $this->findTool($tools, $toolCall->getName());
             $toolCallId = $toolCall->getId();
 
+            // A spent time budget starts no new work (ADR-0067). A call that got
+            // the user's answer still runs: it is the user's decision.
+            $timeSpent = $run->getStats()->isTimeSpent() && !array_key_exists($toolCallId, $answers);
+
             $this->emitStatus($run, Status::TOOL_CALLING, [
                 'tool' => $toolCall->getName(),
                 'tool_call_id' => $toolCallId,
                 'arguments' => $toolCall->getArguments(),
             ]);
 
-            $this->emitStatus($run, Status::TOOL_EXECUTING, [
-                'tool' => $toolCall->getName(),
-                'tool_call_id' => $toolCallId,
-            ]);
+            if (!$timeSpent) {
+                $this->emitStatus($run, Status::TOOL_EXECUTING, [
+                    'tool' => $toolCall->getName(),
+                    'tool_call_id' => $toolCallId,
+                ]);
+            }
 
             // Inject conversation context for AgentTool with FULL_HISTORY strategy
             if ($tool instanceof AgentTool && $tool->getMessageStrategy() === AgentMessageStrategy::FULL_HISTORY) {
@@ -2457,7 +2479,13 @@ abstract class AbstractClient implements ProviderInterface {
 
             $start = microtime(true);
 
-            if ($tool === null) {
+            if ($timeSpent) {
+                $this->reportTimeLimit($run);
+                $ok = false;
+                $errorType = Status::TOOL_ERROR_TIME_LIMIT;
+                $error = 'The time limit of '.$run->getStats()->getTimeLimit().' seconds was reached, so this tool was not run.';
+                $output = $error;
+            } elseif ($tool === null) {
                 // Tool not registered — surface as a per-tool failure rather
                 // than a silent empty result.
                 $ok = false;
@@ -3335,7 +3363,10 @@ abstract class AbstractClient implements ProviderInterface {
             new RunStats(
                 $this->limitOption($options, ChatOption::MAX_AGENT_DEPTH),
                 $this->limitOption($options, ChatOption::MAX_AGENT_CALLS),
-                $this->timeLimitOption($options)
+                $this->timeLimitOption($options),
+                0.0,
+                null,
+                $options[ChatOption::RUN_TIME_SCOPE] ?? RunTimeScope::CALL
             ),
             $this->statusEmitter
         );
@@ -3608,7 +3639,7 @@ abstract class AbstractClient implements ProviderInterface {
     private function resumeRunContext(PausedRun $state, array $answers, ?string $model, array $options): RunContext {
         $run = RunContext::root(
             $this->cancellationFrom($options),
-            RunStats::restore($state->getStats(), $state->getNestedRuns(), $this->timeLimitOption($options)),
+            RunStats::restore($state->getStats(), $state->getNestedRuns(), $this->timeLimitOption($options), 0.0, null, $options[ChatOption::RUN_TIME_SCOPE] ?? RunTimeScope::CALL),
             $this->statusEmitter
         );
 
@@ -3679,6 +3710,72 @@ abstract class AbstractClient implements ProviderInterface {
     }
 
     /**
+     * Ends a tool loop that stopped because the time budget was spent (ADR-0067).
+     *
+     * The top-level run asks the model once more without tools, which can end
+     * after the budget by that request. If that request fails, or in a nested run,
+     * the response is the text the model had so far, without its tool calls. A
+     * cancellation is never swallowed.
+     *
+     * @param ChatResponse $response The last response, with the tool calls that were not answered.
+     * @param Message[] $messages The conversation, ending with the tool results.
+     * @param array<string, mixed> $options The chat options.
+     * @param string $model The model.
+     * @param string $requestId The request id.
+     * @param CancellationToken|null $cancellationToken The token of the call.
+     * @param RunContext $run The run.
+     * @param bool $retried Whether the call already retried without a refused hint.
+     * @param array<int, Usage|null> $requestUsages The usage of each request; the
+     *        final request is added.
+     *
+     * @return ChatResponse The response, with finish reason ChatResponse::FINISH_TIME_LIMIT.
+     */
+    private function finishAfterTimeLimit(ChatResponse $response, array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run, bool &$retried, array &$requestUsages): ChatResponse {
+        if ($run->getDepth() === 0) {
+            try {
+                $final = $this->runFinalSynthesis($messages, $options, $model, $requestId, $cancellationToken, $run, $retried, 'time limit reached');
+                $requestUsages[] = $final->getUsage();
+
+                return new ChatResponse($final->getMessage(), $final->getModel(), $final->getUsage(), ChatResponse::FINISH_TIME_LIMIT, $final->getRequestId());
+            } catch (OperationCancelledException $e) {
+                throw $e;
+            } catch (\Throwable $e) {
+                $this->logWarning('The final request after the time limit failed, returning the text so far', [
+                    'provider' => $this->getName(),
+                    'model' => $model,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+
+        return new ChatResponse(
+            new Message(Role::ASSISTANT, $response->getMessage()->getContent()),
+            $response->getModel(),
+            $response->getUsage(),
+            ChatResponse::FINISH_TIME_LIMIT
+        );
+    }
+
+    /**
+     * Reports that the time budget is spent, once per run tree.
+     *
+     * @param RunContext $run The run that found it spent.
+     */
+    private function reportTimeLimit(RunContext $run): void {
+        $stats = $run->getStats();
+
+        if (!$stats->markTimeLimitReported()) {
+            return;
+        }
+
+        $this->emitStatus($run, Status::TIME_LIMIT_REACHED, [
+            'limit_seconds' => $stats->getTimeLimit(),
+            'used_seconds' => $stats->getTimeUsed(),
+            'scope' => $stats->getTimeScope()->value,
+        ]);
+    }
+
+    /**
      * Runs the non-streaming final synthesis pass (ADR-0059).
      *
      * Issues one request with tools removed so the model produces a text answer
@@ -3693,17 +3790,18 @@ abstract class AbstractClient implements ProviderInterface {
      *
      * @param bool $retried Whether the call already retried without a refused hint.
      *        Set to true when this request retries.
+     * @param string $reason Why the pass runs, for the log line.
      *
      * @return ChatResponse The synthesized text response.
      */
-    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run, bool &$retried): ChatResponse {
+    private function runFinalSynthesis(array $messages, array $options, string $model, string $requestId, ?CancellationToken $cancellationToken, RunContext $run, bool &$retried, string $reason = 'tool loop hit iteration cap'): ChatResponse {
         $cancellationToken?->throwIfCancelled();
 
         $synthMessages = $this->synthesisMessages($messages, $options);
         $synthOptions = $this->synthesisOptions($options);
 
         $this->emitStatus($run, Status::FINAL_SYNTHESIS, ['model' => $model]);
-        $this->logInfo('Final synthesis pass (tool loop hit iteration cap)', [
+        $this->logInfo("Final synthesis pass ($reason)", [
             'provider' => $this->getName(),
             'model' => $model,
         ]);

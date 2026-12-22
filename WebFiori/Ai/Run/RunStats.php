@@ -75,6 +75,20 @@ class RunStats {
     private ?float $timeLimit;
 
     /**
+     * Whether the spent budget was already reported with an event.
+     *
+     * @var bool
+     */
+    private bool $timeLimitReported = false;
+
+    /**
+     * What the time budget covers.
+     *
+     * @var RunTimeScope
+     */
+    private RunTimeScope $timeScope;
+
+    /**
      * Seconds the run had already worked when this clock started, for a resumed run.
      *
      * @var float
@@ -90,14 +104,17 @@ class RunStats {
      * @param float $timeUsedBefore Seconds the run already worked, counted against the budget.
      * @param callable|null $clock Returns the current time in seconds on a
      *        monotonic clock. Defaults to hrtime(); mainly for tests.
+     * @param RunTimeScope $timeScope What the budget covers. Reported in events.
      */
     public function __construct(
         ?int $maxDepth = null,
         ?int $maxAgentCalls = null,
         ?float $timeLimit = null,
         float $timeUsedBefore = 0.0,
-        ?callable $clock = null
+        ?callable $clock = null,
+        RunTimeScope $timeScope = RunTimeScope::CALL
     ) {
+        $this->timeScope = $timeScope;
         $this->maxDepth = $maxDepth;
         $this->maxAgentCalls = $maxAgentCalls;
         $this->timeLimit = $timeLimit;
@@ -224,6 +241,15 @@ class RunStats {
     }
 
     /**
+     * Returns what the time budget covers.
+     *
+     * @return RunTimeScope The scope.
+     */
+    public function getTimeScope(): RunTimeScope {
+        return $this->timeScope;
+    }
+
+    /**
      * Returns the seconds the run has worked: the time before this clock started
      * (a resumed run) plus the time since.
      *
@@ -240,6 +266,18 @@ class RunStats {
      */
     public function isTimeSpent(): bool {
         return $this->timeLimit !== null && $this->getRemainingSeconds() <= 0.0;
+    }
+
+    /**
+     * Marks the spent budget as reported, so the event is emitted once per run tree.
+     *
+     * @return bool True the first time it is called, false after that.
+     */
+    public function markTimeLimitReported(): bool {
+        $first = !$this->timeLimitReported;
+        $this->timeLimitReported = true;
+
+        return $first;
     }
 
     /**
@@ -266,12 +304,13 @@ class RunStats {
      * @param float|null $timeLimit The time budget of the resuming call, or null for none.
      * @param float $timeUsedBefore Seconds the run already worked, counted against the budget.
      * @param callable|null $clock Returns the current time in seconds; mainly for tests.
+     * @param RunTimeScope $timeScope What the budget covers.
      *
      * @return self The restored state.
      */
-    public static function restore(array $data, array $results, ?float $timeLimit = null, float $timeUsedBefore = 0.0, ?callable $clock = null): self {
+    public static function restore(array $data, array $results, ?float $timeLimit = null, float $timeUsedBefore = 0.0, ?callable $clock = null, RunTimeScope $timeScope = RunTimeScope::CALL): self {
         $limit = fn (string $key): ?int => is_int($data[$key] ?? null) ? $data[$key] : null;
-        $stats = new self($limit('max_depth'), $limit('max_agent_calls'), $timeLimit, $timeUsedBefore, $clock);
+        $stats = new self($limit('max_depth'), $limit('max_agent_calls'), $timeLimit, $timeUsedBefore, $clock, $timeScope);
         $stats->agentCalls = is_int($data['agent_calls'] ?? null) ? $data['agent_calls'] : 0;
 
         foreach (is_array($data['calls_by_agent'] ?? null) ? $data['calls_by_agent'] : [] as $agent => $count) {
