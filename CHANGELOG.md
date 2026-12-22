@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.10.0](https://github.com/WebFiori/ai/compare/v1.9.0...v1.10.0) (2026-12-22)
+
+
+### Features
+
+* a soft time budget for a run, and the CI on PHP 8.6 ([5550798](https://github.com/WebFiori/ai/commit/555079810580830d5a39d3435695ca935bc10907))
+* **run:** a soft time budget for a run ([315f444](https://github.com/WebFiori/ai/commit/315f444fc466afbb65934720b91ede646d546976))
+* **run:** add the time budget options and the deadline of a run ([196b312](https://github.com/WebFiori/ai/commit/196b312734a9d7fa6c01f3d916e02694f0f11baf))
+* **run:** carry the time a run worked across a pause ([eac4d13](https://github.com/WebFiori/ai/commit/eac4d1398d3181cb9ea68354066dde95c5bbfd7a))
+* **run:** report nested agents that the time budget skips or cuts short ([63224da](https://github.com/WebFiori/ai/commit/63224da16d24093c602818f289e9e193a38e0e78))
+* **run:** stop a run softly when its time budget is spent ([5fcbd69](https://github.com/WebFiori/ai/commit/5fcbd696d682622ea233b7d00c31b29d4bb8b056))
+* **run:** stop a streaming run softly when its time budget is spent ([6baea38](https://github.com/WebFiori/ai/commit/6baea38e2d1da6e90a1b5eab536247f855521a9f))
+
 ## [1.9.0](https://github.com/WebFiori/ai/compare/v1.8.0...v1.9.0) (2026-12-17)
 
 
