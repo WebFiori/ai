@@ -241,6 +241,25 @@ final class ChatOption {
     public const RUN_CONTEXT = 'run_context';
 
     /**
+     * The time budget of the run, in seconds (ADR-0067).
+     *
+     * A positive number, `0.5` included. Read only by the top-level run, which
+     * shares it with its nested runs. The budget is soft: it is checked before
+     * each request and each tool call, and nothing in flight is interrupted. Use
+     * a CancellationToken to abort a request. Off when absent.
+     */
+    public const RUN_TIME_LIMIT = 'run_time_limit';
+
+    /**
+     * What {@see RUN_TIME_LIMIT} covers: a {@see \WebFiori\Ai\Run\RunTimeScope}.
+     *
+     * `CALL` (default) gives each call its own budget, so a resume starts a new
+     * clock. `RUN` shares one budget across the pauses of a run. Needs
+     * RUN_TIME_LIMIT.
+     */
+    public const RUN_TIME_SCOPE = 'run_time_scope';
+
+    /**
      * Stop sequences that cause the model to stop generating.
      */
     public const STOP = 'stop';

@@ -62,3 +62,4 @@ export GCP_ACCESS_TOKEN="ya29...."
 | 39 | [Multi-Agent Runs](39-multi-agent-runs/) | Delegate to agents with `AgentTool`: nested usage and cost, tagged status events, limits, final answers, per-request tools and run hooks (FakeHttpClient, no API key) |
 | 40 | [Parameters a Model Refuses](40-refused-parameters/) | `UnsupportedParameterException`, `dropOptions` per model, `RETRY_WITHOUT_REFUSED_HINTS`, and streaming HTTP errors (FakeHttpClient, no API key) |
 | 41 | [Suspend and Resume](41-suspend-resume/) | A tool asks the user a question: pause the tool loop, store a signed state, resume with the answer, confirm before acting, several questions, streaming (FakeHttpClient, no API key) |
+| 42 | [A Time Budget for a Run](42-run-time-budget/) | `RUN_TIME_LIMIT`: skip new work and answer once the budget is spent, agents cut short, `RUN_TIME_SCOPE` across a pause, the hard stop with a cancellation token, and streaming (FakeHttpClient, no API key) |
