@@ -1,0 +1,70 @@
+name: Verify config test (temporary)
+
+on:
+  pull_request:
+    branches: [ dev ]
+
+jobs:
+  present:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@feat/verify-config
+    secrets: inherit
+    with:
+      required-secrets: |
+        CODECOV_TOKEN
+        sonar_token
+
+  optional-missing:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@feat/verify-config
+    secrets: inherit
+    with:
+      required-secrets: CODECOV_TOKEN
+      optional-secrets: NOPE_OPTIONAL_SECRET
+      optional-vars: NOPE_OPTIONAL_VAR
+
+  required-missing:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@feat/verify-config
+    secrets: inherit
+    with:
+      required-secrets: CODECOV_TOKEN, NOPE_REQUIRED_SECRET
+      optional-secrets: NOPE_OPTIONAL_SECRET
+      required-vars: NOPE_REQUIRED_VAR
+
+  no-inherit:
+    uses: WebFiori/workflows/.github/workflows/verify-config.yaml@feat/verify-config
+    with:
+      required-secrets: CODECOV_TOKEN
+
+  assert:
+    name: Assert the results
+    needs: [present, optional-missing, required-missing, no-inherit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check
+        env:
+          R_PRESENT: ${{ needs.present.result }}
+          O_PRESENT: ${{ needs.present.outputs.ok }}
+          R_OPT: ${{ needs.optional-missing.result }}
+          O_OPT_OK: ${{ needs.optional-missing.outputs.ok }}
+          O_OPT_MISSING: ${{ needs.optional-missing.outputs.missing-optional }}
+          R_REQ: ${{ needs.required-missing.result }}
+          O_REQ_OK: ${{ needs.required-missing.outputs.ok }}
+          O_REQ_MISSING: ${{ needs.required-missing.outputs.missing-required }}
+          O_REQ_OPT: ${{ needs.required-missing.outputs.missing-optional }}
+          R_NOINH: ${{ needs.no-inherit.result }}
+          O_NOINH: ${{ needs.no-inherit.outputs.missing-required }}
+        run: |
+          fail=0
+          expect() { if [ "$2" = "$3" ]; then echo "ok   $1: $2"; else echo "FAIL $1: got '$2', expected '$3'"; fail=1; fi; }
+          expect "present result"                 "$R_PRESENT" success
+          expect "present ok"                     "$O_PRESENT" true
+          expect "optional-missing result"        "$R_OPT" success
+          expect "optional-missing ok"            "$O_OPT_OK" true
+          expect "optional-missing list"          "$O_OPT_MISSING" "secrets.NOPE_OPTIONAL_SECRET,vars.NOPE_OPTIONAL_VAR"
+          expect "required-missing result"        "$R_REQ" failure
+          expect "required-missing ok"            "$O_REQ_OK" false
+          expect "required-missing list"          "$O_REQ_MISSING" "secrets.NOPE_REQUIRED_SECRET,vars.NOPE_REQUIRED_VAR"
+          expect "required-missing optional list" "$O_REQ_OPT" "secrets.NOPE_OPTIONAL_SECRET"
+          expect "no-inherit result"              "$R_NOINH" failure
+          expect "no-inherit list"                "$O_NOINH" "secrets.CODECOV_TOKEN"
+          exit $fail
