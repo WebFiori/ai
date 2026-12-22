@@ -220,6 +220,18 @@ final class RunContext {
     }
 
     /**
+     * Returns the seconds left of the time budget of the run tree.
+     *
+     * A tool that starts its own `chat()` can use it to choose a request timeout
+     * under the budget. The library does not change any timeout with it.
+     *
+     * @return float|null The seconds, never below 0, or null without a budget.
+     */
+    public function getRemainingSeconds(): ?float {
+        return $this->stats->getRemainingSeconds();
+    }
+
+    /**
      * Returns the unique id of this run.
      *
      * @return string The id.

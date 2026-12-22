@@ -30,6 +30,10 @@ final class RunLimit {
      * The nesting depth ({@see \WebFiori\Ai\ChatOption::MAX_AGENT_DEPTH}).
      */
     public const DEPTH = 'depth';
+    /**
+     * The time budget of the run ({@see \WebFiori\Ai\ChatOption::RUN_TIME_LIMIT}), in seconds.
+     */
+    public const TIME = 'time';
 
     /**
      * Which limit: one of the constants of this class.
@@ -41,17 +45,17 @@ final class RunLimit {
     /**
      * The configured maximum.
      *
-     * @var int
+     * @var int|float
      */
-    private int $max;
+    private int|float $max;
 
     /**
      * Creates a limit.
      *
      * @param string $limit One of the constants of this class.
-     * @param int $max The configured maximum.
+     * @param int|float $max The configured maximum. Seconds for the time limit.
      */
-    public function __construct(string $limit, int $max) {
+    public function __construct(string $limit, int|float $max) {
         $this->limit = $limit;
         $this->max = $max;
     }
@@ -68,9 +72,9 @@ final class RunLimit {
     /**
      * Returns the configured maximum.
      *
-     * @return int The maximum.
+     * @return int|float The maximum.
      */
-    public function getMax(): int {
+    public function getMax(): int|float {
         return $this->max;
     }
 
@@ -88,6 +92,7 @@ final class RunLimit {
         return match ($this->limit) {
             self::DEPTH => $subject.' was not run: agents may nest at most '.$this->max.' level(s) deep. Answer with the information you have.',
             self::CALLS => $subject.' was not run: at most '.$this->max.' agent call(s) are allowed in one request. Answer with the information you have.',
+            self::TIME => $subject.' was not run: the time limit of '.$this->max.' second(s) was reached. Answer with the information you have.',
             default => $subject.' was not run: it may be called at most '.$this->max.' time(s) in one request. Answer with the information you have.',
         };
     }

@@ -32,6 +32,13 @@ class RunStats {
      * @var array<string, int>
      */
     private array $callsByAgent = [];
+
+    /**
+     * Source of the current time in seconds, on a monotonic clock.
+     *
+     * @var callable
+     */
+    private $clock;
     /**
      * Maximum number of agent runs allowed in the tree, or null for no limit.
      *
@@ -54,14 +61,49 @@ class RunStats {
     private array $results = [];
 
     /**
+     * The time of the clock when this state was created.
+     *
+     * @var float
+     */
+    private float $startedAt;
+
+    /**
+     * The time budget in seconds, or null for none.
+     *
+     * @var float|null
+     */
+    private ?float $timeLimit;
+
+    /**
+     * Seconds the run had already worked when this clock started, for a resumed run.
+     *
+     * @var float
+     */
+    private float $timeUsedBefore;
+
+    /**
      * Creates the shared state of a run tree.
      *
      * @param int|null $maxDepth The maximum nesting depth, or null for no limit.
      * @param int|null $maxAgentCalls The maximum number of agent runs, or null for no limit.
+     * @param float|null $timeLimit The time budget in seconds, or null for none.
+     * @param float $timeUsedBefore Seconds the run already worked, counted against the budget.
+     * @param callable|null $clock Returns the current time in seconds on a
+     *        monotonic clock. Defaults to hrtime(); mainly for tests.
      */
-    public function __construct(?int $maxDepth = null, ?int $maxAgentCalls = null) {
+    public function __construct(
+        ?int $maxDepth = null,
+        ?int $maxAgentCalls = null,
+        ?float $timeLimit = null,
+        float $timeUsedBefore = 0.0,
+        ?callable $clock = null
+    ) {
         $this->maxDepth = $maxDepth;
         $this->maxAgentCalls = $maxAgentCalls;
+        $this->timeLimit = $timeLimit;
+        $this->timeUsedBefore = $timeUsedBefore;
+        $this->clock = $clock ?? fn (): float => hrtime(true) / 1e9;
+        $this->startedAt = ($this->clock)();
     }
 
     /**
@@ -76,9 +118,10 @@ class RunStats {
     /**
      * Returns the limit that a new nested run would exceed, if any.
      *
-     * Checks the depth limit, then the limit of agent runs in the tree, then the
-     * limit of runs of the given agent. A run that is not an agent (no agent
-     * name) is checked against the depth limit only.
+     * Checks the depth limit, then the time budget, then the limit of agent runs in
+     * the tree, then the limit of runs of the given agent. A run that is not an
+     * agent (no agent name) is checked against the depth limit and the time
+     * budget only.
      *
      * @param int $depth The depth the new run would have.
      * @param string|null $agent The agent name of the new run, or null.
@@ -90,6 +133,10 @@ class RunStats {
     public function findExceededLimit(int $depth, ?string $agent = null, ?int $maxCallsOfAgent = null): ?RunLimit {
         if ($this->maxDepth !== null && $depth > $this->maxDepth) {
             return new RunLimit(RunLimit::DEPTH, $this->maxDepth);
+        }
+
+        if ($this->isTimeSpent()) {
+            return new RunLimit(RunLimit::TIME, $this->timeLimit);
         }
 
         if ($agent === null) {
@@ -146,12 +193,53 @@ class RunStats {
     }
 
     /**
+     * Returns the seconds left of the time budget.
+     *
+     * @return float|null The seconds, never below 0, or null without a budget.
+     */
+    public function getRemainingSeconds(): ?float {
+        if ($this->timeLimit === null) {
+            return null;
+        }
+
+        return max(0.0, $this->timeLimit - $this->getTimeUsed());
+    }
+
+    /**
      * Returns the results of the nested runs added so far.
      *
      * @return RunResult[] The results, in the order they were added.
      */
     public function getResults(): array {
         return $this->results;
+    }
+
+    /**
+     * Returns the time budget.
+     *
+     * @return float|null The seconds, or null for none.
+     */
+    public function getTimeLimit(): ?float {
+        return $this->timeLimit;
+    }
+
+    /**
+     * Returns the seconds the run has worked: the time before this clock started
+     * (a resumed run) plus the time since.
+     *
+     * @return float The seconds.
+     */
+    public function getTimeUsed(): float {
+        return $this->timeUsedBefore + (($this->clock)() - $this->startedAt);
+    }
+
+    /**
+     * Returns whether the time budget is spent.
+     *
+     * @return bool True when there is a budget and no time is left.
+     */
+    public function isTimeSpent(): bool {
+        return $this->timeLimit !== null && $this->getRemainingSeconds() <= 0.0;
     }
 
     /**
@@ -175,12 +263,15 @@ class RunStats {
      *
      * @param array<string, mixed> $data The data of {@see toArray()}.
      * @param RunResult[] $results The results of the nested runs before the pause.
+     * @param float|null $timeLimit The time budget of the resuming call, or null for none.
+     * @param float $timeUsedBefore Seconds the run already worked, counted against the budget.
+     * @param callable|null $clock Returns the current time in seconds; mainly for tests.
      *
      * @return self The restored state.
      */
-    public static function restore(array $data, array $results): self {
+    public static function restore(array $data, array $results, ?float $timeLimit = null, float $timeUsedBefore = 0.0, ?callable $clock = null): self {
         $limit = fn (string $key): ?int => is_int($data[$key] ?? null) ? $data[$key] : null;
-        $stats = new self($limit('max_depth'), $limit('max_agent_calls'));
+        $stats = new self($limit('max_depth'), $limit('max_agent_calls'), $timeLimit, $timeUsedBefore, $clock);
         $stats->agentCalls = is_int($data['agent_calls'] ?? null) ? $data['agent_calls'] : 0;
 
         foreach (is_array($data['calls_by_agent'] ?? null) ? $data['calls_by_agent'] : [] as $agent => $count) {

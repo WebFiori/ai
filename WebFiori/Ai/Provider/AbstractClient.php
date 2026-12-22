@@ -65,6 +65,7 @@ use WebFiori\Ai\Run\PendingInput;
 use WebFiori\Ai\Run\RunContext;
 use WebFiori\Ai\Run\RunResult;
 use WebFiori\Ai\Run\RunStats;
+use WebFiori\Ai\Run\RunTimeScope;
 use WebFiori\Ai\Status;
 use WebFiori\Ai\StatusEmitterInterface;
 use WebFiori\Ai\Temperature\ChatContext;
@@ -3333,10 +3334,45 @@ abstract class AbstractClient implements ProviderInterface {
             $this->cancellationFrom($options),
             new RunStats(
                 $this->limitOption($options, ChatOption::MAX_AGENT_DEPTH),
-                $this->limitOption($options, ChatOption::MAX_AGENT_CALLS)
+                $this->limitOption($options, ChatOption::MAX_AGENT_CALLS),
+                $this->timeLimitOption($options)
             ),
             $this->statusEmitter
         );
+    }
+
+    /**
+     * Returns the time budget of a call, after checking ChatOption::RUN_TIME_LIMIT
+     * and ChatOption::RUN_TIME_SCOPE.
+     *
+     * @param array<string, mixed> $options The chat options.
+     *
+     * @return float|null The budget in seconds, or null for none.
+     *
+     * @throws InvalidConfigException If the limit is not a positive, finite number,
+     *         the scope is not a RunTimeScope, or the scope is set without a limit.
+     */
+    private function timeLimitOption(array $options): ?float {
+        $limit = $options[ChatOption::RUN_TIME_LIMIT] ?? null;
+        $scope = $options[ChatOption::RUN_TIME_SCOPE] ?? null;
+
+        if ($scope !== null && !$scope instanceof RunTimeScope) {
+            throw new InvalidConfigException('ChatOption::RUN_TIME_SCOPE must be a RunTimeScope.', ChatOption::RUN_TIME_SCOPE);
+        }
+
+        if ($limit === null) {
+            if ($scope !== null) {
+                throw new InvalidConfigException('ChatOption::RUN_TIME_SCOPE needs ChatOption::RUN_TIME_LIMIT, the budget it applies to.', ChatOption::RUN_TIME_SCOPE);
+            }
+
+            return null;
+        }
+
+        if ((!is_int($limit) && !is_float($limit)) || !is_finite($limit) || $limit <= 0) {
+            throw new InvalidConfigException('ChatOption::RUN_TIME_LIMIT must be a positive number of seconds.', ChatOption::RUN_TIME_LIMIT);
+        }
+
+        return (float) $limit;
     }
 
     /**
@@ -3572,7 +3608,7 @@ abstract class AbstractClient implements ProviderInterface {
     private function resumeRunContext(PausedRun $state, array $answers, ?string $model, array $options): RunContext {
         $run = RunContext::root(
             $this->cancellationFrom($options),
-            RunStats::restore($state->getStats(), $state->getNestedRuns()),
+            RunStats::restore($state->getStats(), $state->getNestedRuns(), $this->timeLimitOption($options)),
             $this->statusEmitter
         );
 
